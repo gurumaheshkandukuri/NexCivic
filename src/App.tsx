@@ -31,6 +31,7 @@ import NotificationPermissionModal from "./components/NotificationPermissionModa
 import NotificationToast from "./components/NotificationToast";
 import { subscribeNotifications, NotificationPayload } from "./services/notificationService";
 import { notificationWorkflow } from "./services/notificationWorkflow";
+import { ANALYTICS_CONSENT_KEY, GA_MEASUREMENT_ID, getAnalyticsConsent, initGA4, trackPageView } from "./utils/analytics";
 
 // Route & Drawer Code Splitting
 const ReportIssue = lazy(() => import("./components/ReportIssue"));
@@ -60,19 +61,14 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<string>("landing");
   const [loading, setLoading] = useState(true);
   const [authError, setAuthError] = useState<string>("");
-  const [analyticsConsent, setAnalyticsConsent] = useState<"granted" | "denied" | null>(() => {
-    try {
-      const stored = localStorage.getItem("nexcivic_analytics_consent");
-      return stored === "granted" || stored === "denied" ? stored : null;
-    } catch {
-      return null;
-    }
-  });
+  const [analyticsConsent, setAnalyticsConsent] = useState<"granted" | "denied" | null>(() =>
+    getAnalyticsConsent()
+  );
 
   const handleAnalyticsConsent = (choice: "granted" | "denied") => {
     setAnalyticsConsent(choice);
     try {
-      localStorage.setItem("nexcivic_analytics_consent", choice);
+      localStorage.setItem(ANALYTICS_CONSENT_KEY, choice);
     } catch {
       // Ignore storage failures in restricted browsing modes
     }
@@ -101,6 +97,15 @@ export default function App() {
   useEffect(() => {
     window.scrollTo({ top: 0, behavior: "instant" });
   }, [activeTab]);
+
+  // Consent-gated CSP-safe GA4 initialization and SPA page_view tracking
+  useEffect(() => {
+    if (analyticsConsent !== "granted" || !GA_MEASUREMENT_ID) return;
+    if (initGA4(GA_MEASUREMENT_ID)) {
+      const routePath = activeTab === "landing" ? "/" : `/${activeTab}`;
+      trackPageView(routePath, `NexCivic — ${activeTab}`);
+    }
+  }, [analyticsConsent, activeTab]);
 
   // Apply permanent Dark theme to DOM, Initialize Offline Queue & Notification Workflow
   useEffect(() => {
