@@ -2,6 +2,7 @@
 import { 
   collection, 
   doc, 
+  getDoc,
   getDocs, 
   updateDoc, 
   deleteDoc,
@@ -39,6 +40,7 @@ export interface NotificationPayload {
   body: string;
   type: NotificationType;
   issueId?: string;
+  state?: string | null;
   read?: boolean;
   createdAt?: any;
   expiresAt?: any;
@@ -51,8 +53,52 @@ export interface NotificationPayload {
     sourceEvent?: string;
     priority?: NotificationPriority;
     deliverySuppressed?: boolean;
+    state?: string | null;
     [key: string]: any;
   };
+}
+
+function checkIsHQRole(userRole?: string): boolean {
+  return userRole === ROLES.MUNICIPALITY_HQ || userRole === "MunicipalityHQ" || userRole === "MunicipalityMgr";
+}
+
+async function getHqAssignedState(recipientUID: string): Promise<string | null> {
+  if (!recipientUID) return null;
+  try {
+    const userSnap = await getDoc(doc(db, "users", recipientUID));
+    if (userSnap.exists()) {
+      return userSnap.data()?.assignedState || null;
+    }
+  } catch {
+    // Non-fatal: falls back to personal notifications if user doc read fails
+  }
+  return null;
+}
+
+function mapNotificationDoc(d: any): NotificationPayload {
+  const data = d.data();
+  return {
+    notificationId: d.id,
+    recipientUID: data.recipientUID || data.userUID || "",
+    recipientRole: data.recipientRole || "CITIZEN",
+    title: data.title || "Notification",
+    body: data.body || data.message || "",
+    type: data.type || "SYSTEM_NOTIFICATION",
+    issueId: data.issueId || data.relatedComplaintId || "",
+    state: data.state ?? null,
+    read: data.read ?? false,
+    createdAt: data.createdAt,
+    expiresAt: data.expiresAt,
+    metadata: data.metadata || {}
+  };
+}
+
+function filterActiveNotifications(items: NotificationPayload[], nowMs: number): NotificationPayload[] {
+  return items.filter((item) => {
+    if (!item.expiresAt) return true;
+    const expMs = item.expiresAt.toMillis ? item.expiresAt.toMillis() : new Date(item.expiresAt).getTime();
+    return expMs > nowMs;
+  });
 }
 
 /**
@@ -61,14 +107,11 @@ export interface NotificationPayload {
 export async function hasEventBeenDispatched(eventId: string, recipientUID: string): Promise<boolean> {
   if (!eventId || !recipientUID) return false;
   
-  // Security guard: only query deduplication if recipient matches current user or broadcast or authorized
   const currentUID = auth.currentUser?.uid;
   if (!currentUID) return false;
 
-  const isRecipient = recipientUID === currentUID;
-  const isHqBroadcast = recipientUID === "MUNICIPALITY_HQ_ALL";
-
-  if (!isRecipient && !isHqBroadcast) {
+  // Citizens/Inspectors cannot query HQ broadcast docs under least-privilege rules
+  if (recipientUID !== currentUID) {
     return false;
   }
 
@@ -111,6 +154,7 @@ export async function createNotification(payload: NotificationPayload): Promise<
       type: payload.type,
       issueId: payload.issueId || "",
       relatedComplaintId: payload.issueId || "",
+      state: payload.state ?? payload.metadata?.state ?? null,
       read: false,
       createdAt: serverTimestamp(),
       expiresAt: payload.expiresAt || null,
@@ -153,29 +197,41 @@ export async function markAsRead(notificationId: string): Promise<void> {
 }
 
 /**
- * Mark all unread notifications for a user as read
+ * Mark all unread notifications for a user as read (strictly state-scoped for HQ broadcasts)
  */
 export async function markAllAsRead(recipientUID: string, userRole?: string): Promise<void> {
   if (!recipientUID) return;
   const path = "notifications";
   try {
-    const isHQ = userRole === ROLES.MUNICIPALITY_HQ || userRole === "MunicipalityHQ" || userRole === "MunicipalityMgr";
-    const recipientFilter = isHQ 
-      ? where("recipientUID", "in", [recipientUID, "MUNICIPALITY_HQ_ALL"])
-      : where("recipientUID", "==", recipientUID);
-
-    const q = query(
-      collection(db, "notifications"), 
-      recipientFilter, 
+    const personalQ = query(
+      collection(db, "notifications"),
+      where("recipientUID", "==", recipientUID),
       where("read", "==", false)
     );
-    const snap = await getDocs(q);
+    const personalSnap = await getDocs(personalQ);
 
-    if (snap.empty) return;
+    const docsToUpdate = new Map<string, any>();
+    personalSnap.docs.forEach((d) => docsToUpdate.set(d.id, d.ref));
+
+    if (checkIsHQRole(userRole)) {
+      const assignedState = await getHqAssignedState(recipientUID);
+      if (assignedState) {
+        const broadcastQ = query(
+          collection(db, "notifications"),
+          where("recipientUID", "==", "MUNICIPALITY_HQ_ALL"),
+          where("state", "==", assignedState),
+          where("read", "==", false)
+        );
+        const broadcastSnap = await getDocs(broadcastQ);
+        broadcastSnap.docs.forEach((d) => docsToUpdate.set(d.id, d.ref));
+      }
+    }
+
+    if (docsToUpdate.size === 0) return;
 
     const batch = writeBatch(db);
-    snap.docs.forEach((d) => {
-      batch.update(doc(db, "notifications", d.id), {
+    docsToUpdate.forEach((docRef) => {
+      batch.update(docRef, {
         read: true,
         readAt: serverTimestamp()
       });
@@ -201,84 +257,104 @@ export async function deleteNotification(notificationId: string): Promise<void> 
 }
 
 /**
- * Realtime subscription with initial 50-item limit, expiration filtering, and Browser Notification API
+ * Real-time notification listener scoped to personal recipientUID and (for HQ) assignedState broadcasts
  */
 export function subscribeNotifications(
   recipientUID: string, 
-  callback: (notifications: NotificationPayload[], unreadCount: number, lastSnap: DocumentSnapshot | null) => void,
+  callback: (items: NotificationPayload[], unreadCount: number, lastDocSnap: DocumentSnapshot | null) => void,
   pageSize: number = 50,
   userRole?: string
 ) {
   if (!recipientUID) return () => {};
   const path = "notifications";
-  let isFirstLoad = true;
+  let isDisposed = false;
+  let isFirstPersonalLoad = true;
+  let isFirstBroadcastLoad = true;
+  let personalItems: NotificationPayload[] = [];
+  let broadcastItems: NotificationPayload[] = [];
+  let latestSnap: DocumentSnapshot | null = null;
+  let unsubBroadcast: () => void = () => {};
+
+  const emitMerged = () => {
+    const mergedMap = new Map<string, NotificationPayload>();
+    [...personalItems, ...broadcastItems].forEach((item) => {
+      if (item.notificationId) mergedMap.set(item.notificationId, item);
+    });
+    const combined = Array.from(mergedMap.values()).sort((a, b) => {
+      const timeA = a.createdAt?.toMillis ? a.createdAt.toMillis() : (a.createdAt ? new Date(a.createdAt).getTime() : 0);
+      const timeB = b.createdAt?.toMillis ? b.createdAt.toMillis() : (b.createdAt ? new Date(b.createdAt).getTime() : 0);
+      return timeB - timeA;
+    }).slice(0, pageSize);
+
+    const unreadCount = combined.filter((item) => !item.read).length;
+    callback(combined, unreadCount, latestSnap);
+  };
+
+  const triggerBrowserAlert = (snap: any, isFirst: boolean) => {
+    if (!isFirst && typeof Notification !== "undefined" && Notification.permission === "granted") {
+      snap.docChanges().forEach((change: any) => {
+        if (change.type === "added") {
+          const newNotif = change.doc.data();
+          try {
+            new Notification(newNotif.title || "NexCivic Alert", {
+              body: newNotif.body || newNotif.message || "",
+              icon: "/icon-192.png",
+              badge: "/favicon.ico"
+            });
+          } catch (e) {
+            console.warn("[NotificationService] Browser Notification API trigger error:", e);
+          }
+        }
+      });
+    }
+  };
 
   try {
-    const isHQ = userRole === ROLES.MUNICIPALITY_HQ || userRole === "MunicipalityHQ" || userRole === "MunicipalityMgr";
-    const recipientFilter = isHQ 
-      ? where("recipientUID", "in", [recipientUID, "MUNICIPALITY_HQ_ALL"])
-      : where("recipientUID", "==", recipientUID);
-
-    const q = query(
-      collection(db, "notifications"), 
-      recipientFilter, 
+    const qPersonal = query(
+      collection(db, "notifications"),
+      where("recipientUID", "==", recipientUID),
       orderBy("createdAt", "desc"),
       firestoreLimit(pageSize)
     );
 
-    return onSnapshot(q, (snap) => {
+    const unsubPersonal = onSnapshot(qPersonal, (snap) => {
       const nowMs = Date.now();
-      const lastSnap = snap.docs.length > 0 ? snap.docs[snap.docs.length - 1] : null;
-
-      const items: NotificationPayload[] = snap.docs
-        .map((d) => {
-          const data = d.data();
-          return {
-            notificationId: d.id,
-            recipientUID: data.recipientUID || data.userUID || "",
-            recipientRole: data.recipientRole || "CITIZEN",
-            title: data.title || "Notification",
-            body: data.body || data.message || "",
-            type: data.type || "SYSTEM_NOTIFICATION",
-            issueId: data.issueId || data.relatedComplaintId || "",
-            read: data.read ?? false,
-            createdAt: data.createdAt,
-            expiresAt: data.expiresAt,
-            metadata: data.metadata || {}
-          };
-        })
-        // Filter out expired notifications
-        .filter((item) => {
-          if (!item.expiresAt) return true;
-          const expMs = item.expiresAt.toMillis ? item.expiresAt.toMillis() : new Date(item.expiresAt).getTime();
-          return expMs > nowMs;
-        });
-
-      const unreadCount = items.filter((item) => !item.read).length;
-
-      // Trigger Browser Notification API for new incoming items (if permission granted)
-      if (!isFirstLoad && typeof Notification !== "undefined" && Notification.permission === "granted") {
-        snap.docChanges().forEach((change) => {
-          if (change.type === "added") {
-            const newNotif = change.doc.data();
-            try {
-              new Notification(newNotif.title || "NexCivic Alert", {
-                body: newNotif.body || newNotif.message || "",
-                icon: "/icon-192.png",
-                badge: "/favicon.ico"
-              });
-            } catch (e) {
-              console.warn("[NotificationService] Browser Notification API trigger error:", e);
-            }
-          }
-        });
-      }
-
-      isFirstLoad = false;
-      callback(items, unreadCount, lastSnap);
+      latestSnap = snap.docs.length > 0 ? snap.docs[snap.docs.length - 1] : null;
+      personalItems = filterActiveNotifications(snap.docs.map(mapNotificationDoc), nowMs);
+      triggerBrowserAlert(snap, isFirstPersonalLoad);
+      isFirstPersonalLoad = false;
+      emitMerged();
     }, (error) => {
       handleFirestoreError(error, OperationType.LIST, path);
     });
+
+    if (checkIsHQRole(userRole)) {
+      getHqAssignedState(recipientUID).then((assignedState) => {
+        if (isDisposed || !assignedState) return;
+        const qBroadcast = query(
+          collection(db, "notifications"),
+          where("recipientUID", "==", "MUNICIPALITY_HQ_ALL"),
+          where("state", "==", assignedState),
+          orderBy("createdAt", "desc"),
+          firestoreLimit(pageSize)
+        );
+        unsubBroadcast = onSnapshot(qBroadcast, (snap) => {
+          const nowMs = Date.now();
+          broadcastItems = filterActiveNotifications(snap.docs.map(mapNotificationDoc), nowMs);
+          triggerBrowserAlert(snap, isFirstBroadcastLoad);
+          isFirstBroadcastLoad = false;
+          emitMerged();
+        }, (error) => {
+          handleFirestoreError(error, OperationType.LIST, path);
+        });
+      });
+    }
+
+    return () => {
+      isDisposed = true;
+      unsubPersonal();
+      unsubBroadcast();
+    };
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
     return () => {};
@@ -306,28 +382,7 @@ export async function loadMoreNotifications(
     const nowMs = Date.now();
     const newLastSnap = snap.docs.length > 0 ? snap.docs[snap.docs.length - 1] : null;
 
-    const items: NotificationPayload[] = snap.docs
-      .map((d) => {
-        const data = d.data();
-        return {
-          notificationId: d.id,
-          recipientUID: data.recipientUID || data.userUID || "",
-          recipientRole: data.recipientRole || "CITIZEN",
-          title: data.title || "Notification",
-          body: data.body || data.message || "",
-          type: data.type || "SYSTEM_NOTIFICATION",
-          issueId: data.issueId || data.relatedComplaintId || "",
-          read: data.read ?? false,
-          createdAt: data.createdAt,
-          expiresAt: data.expiresAt,
-          metadata: data.metadata || {}
-        };
-      })
-      .filter((item) => {
-        if (!item.expiresAt) return true;
-        const expMs = item.expiresAt.toMillis ? item.expiresAt.toMillis() : new Date(item.expiresAt).getTime();
-        return expMs > nowMs;
-      });
+    const items = filterActiveNotifications(snap.docs.map(mapNotificationDoc), nowMs);
 
     return { items, newLastSnap };
   } catch (err) {
@@ -336,23 +391,34 @@ export async function loadMoreNotifications(
 }
 
 /**
- * Get count of unread notifications
+ * Get count of unread notifications (strictly state-scoped for HQ broadcasts)
  */
 export async function getUnreadCount(recipientUID: string, userRole?: string): Promise<number> {
   if (!recipientUID) return 0;
   try {
-    const isHQ = userRole === ROLES.MUNICIPALITY_HQ || userRole === "MunicipalityHQ" || userRole === "MunicipalityMgr";
-    const recipientFilter = isHQ 
-      ? where("recipientUID", "in", [recipientUID, "MUNICIPALITY_HQ_ALL"])
-      : where("recipientUID", "==", recipientUID);
-
-    const q = query(
-      collection(db, "notifications"), 
-      recipientFilter, 
+    const qPersonal = query(
+      collection(db, "notifications"),
+      where("recipientUID", "==", recipientUID),
       where("read", "==", false)
     );
-    const snap = await getDocs(q);
-    return snap.size;
+    const personalSnap = await getDocs(qPersonal);
+    const uniqueIds = new Set<string>(personalSnap.docs.map((d) => d.id));
+
+    if (checkIsHQRole(userRole)) {
+      const assignedState = await getHqAssignedState(recipientUID);
+      if (assignedState) {
+        const qBroadcast = query(
+          collection(db, "notifications"),
+          where("recipientUID", "==", "MUNICIPALITY_HQ_ALL"),
+          where("state", "==", assignedState),
+          where("read", "==", false)
+        );
+        const broadcastSnap = await getDocs(qBroadcast);
+        broadcastSnap.docs.forEach((d) => uniqueIds.add(d.id));
+      }
+    }
+
+    return uniqueIds.size;
   } catch (error) {
     return 0;
   }
@@ -376,6 +442,7 @@ export function getAdvancedNotificationPayload(params: any): any {
     targetUID: params.targetUID,
     userUID: params.targetUID,
     recipientUID: params.targetUID,
+    state: params.state ?? null,
     title: params.title,
     message: params.message || params.body,
     body: params.body || params.message,
@@ -395,6 +462,7 @@ export function getAdvancedNotificationPayload(params: any): any {
       recipientRole: "CITIZEN",
       sourceEvent: params.type || "SYSTEM",
       priority: params.severity === "high" ? "HIGH" : "MEDIUM",
+      state: params.state ?? null,
       ...(params.metadata || {})
     }
   };

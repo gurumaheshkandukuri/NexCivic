@@ -109,3 +109,44 @@ export const districtCodes: Record<string, string> = {
   "West Godavari": "WG",
   "Y.S.R. Kadapa": "YSR"
 };
+
+export interface OfficialLocationDefaults {
+  state: string;
+  district: string;
+  ulb: string;
+  latitude: number;
+  longitude: number;
+  defaultLandmark: string;
+}
+
+/**
+ * Resolves valid Andhra Pradesh / Telangana location defaults for official imports and dispatches.
+ */
+export function resolveOfficialLocationDefaults(
+  assignedState?: string | null,
+  assignedDistrict?: string | null,
+  assignedUlb?: string | null
+): OfficialLocationDefaults {
+  const state = assignedState === "Andhra Pradesh" ? "Andhra Pradesh" : "Telangana";
+  const stateDistricts = locationData[state] || {};
+  const preferredDistrict = state === "Andhra Pradesh" ? "Krishna" : "Hyderabad";
+  const district =
+    (assignedDistrict && stateDistricts[assignedDistrict] && assignedDistrict) ||
+    (stateDistricts[preferredDistrict] ? preferredDistrict : Object.keys(stateDistricts)[0] || "");
+  const ulbList = stateDistricts[district] || [];
+  const ulb =
+    (assignedUlb && ulbList.includes(assignedUlb) && assignedUlb) ||
+    ulbList[0] ||
+    (state === "Andhra Pradesh" ? "VIJAYAWADA MUNICIPAL CORPORATION" : "HYDERABAD (GHMC)");
+  const latitude = state === "Andhra Pradesh" ? 16.5062 : 17.385;
+  const longitude = state === "Andhra Pradesh" ? 80.648 : 78.4867;
+
+  return {
+    state,
+    district,
+    ulb,
+    latitude,
+    longitude,
+    defaultLandmark: `${district} Municipal Civic Zone`
+  };
+}

@@ -1,8 +1,8 @@
 import React, { useState, useEffect } from "react";
 import {
-  createUserWithEmailAndPassword,
-  signInWithEmailAndPassword
+  sendPasswordResetEmail
 } from "firebase/auth";
+import { auth } from "../firebase-init";
 import { authService } from "../services/authService";
 import { getAuthErrorMessage } from "../ErrorHandler";
 import { UserProfile } from "../types";
@@ -34,6 +34,7 @@ import { createUserProfile } from "../services/userService";
 export default function AuthPage({ onSuccess, globalError }: AuthPageProps) {
   const [isLogin, setIsLogin] = useState(true);
   const [error, setError] = useState("");
+  const [resetMessage, setResetMessage] = useState("");
   const [loading, setLoading] = useState(false);
 
   // Login form field state
@@ -73,11 +74,46 @@ export default function AuthPage({ onSuccess, globalError }: AuthPageProps) {
   const handleAuthAction = async (action: () => Promise<any>) => {
     setLoading(true);
     setError("");
+    setResetMessage("");
     try {
       await action();
       onSuccess();
     } catch (err: any) {
+      console.error("[AuthPage] Auth flow error:", {
+        code: err?.code || null,
+        message: err?.message || String(err),
+        err
+      });
       setError(getAuthErrorMessage(err));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleForgotPassword = async () => {
+    setError("");
+    setResetMessage("");
+    const cleanEmail = loginEmail.trim();
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setError("Please enter your valid email address first to reset your password.");
+      return;
+    }
+
+    setLoading(true);
+    try {
+      await sendPasswordResetEmail(auth, cleanEmail);
+      setResetMessage("If an account exists for this email, a password reset link has been sent.");
+    } catch (err: any) {
+      if (err?.code === "auth/user-not-found") {
+        setResetMessage("If an account exists for this email, a password reset link has been sent.");
+      } else {
+        console.error("[AuthPage] Password reset error:", {
+          code: err?.code || null,
+          message: err?.message || String(err),
+          err
+        });
+        setError(getAuthErrorMessage(err));
+      }
     } finally {
       setLoading(false);
     }
@@ -87,31 +123,54 @@ export default function AuthPage({ onSuccess, globalError }: AuthPageProps) {
 
   const handleLoginSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!loginEmail || !loginPassword) return;
-    handleAuthAction(() => authService.login(loginEmail, loginPassword));
+    const cleanLoginEmail = loginEmail.trim();
+    if (!cleanLoginEmail || !loginPassword) return;
+    handleAuthAction(() => authService.login(cleanLoginEmail, loginPassword));
   };
 
   const handleSignUpSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    const cleanName = fullName.trim();
+    const cleanEmail = email.trim();
+    const cleanPhone = phone.trim();
+
+    if (!cleanName || !cleanEmail) {
+      setError("Please enter your full name and a valid email address.");
+      return;
+    }
+    if (password.length < 6) {
+      setError("Password must be at least 6 characters long.");
+      return;
+    }
+
     handleAuthAction(async () => {
-      const userCredential = await authService.signup(email, password);
+      const userCredential = await authService.signup(cleanEmail, password);
       const uid = userCredential.user.uid;
       try {
         await createUserProfile(uid, {
-          name: fullName,
-          email,
+          name: cleanName,
+          email: cleanEmail,
           role: ROLES.CITIZEN,
-          phone,
-          assignedState: null,
-          assignedDistrict: null,
-          assignedULBs: [],
+          phone: cleanPhone,
+          assignedState: state || null,
+          assignedDistrict: district || null,
+          assignedULBs: ulb ? [ulb] : [],
           xp: 0,
         });
         setStep(3);
-      } catch (error) {
+      } catch (profileErr: any) {
+        console.error("[AuthPage] Failed to create Citizen profile in Firestore:", {
+          code: profileErr?.code || null,
+          message: profileErr?.message || String(profileErr),
+          profileErr
+        });
         // If Firestore profile creation fails, delete the Auth user to prevent orphaned accounts
-        await userCredential.user.delete();
-        throw new Error("Failed to create user profile. Please try again.");
+        try {
+          await userCredential.user.delete();
+        } catch (cleanupErr) {
+          console.error("[AuthPage] Failed to delete orphaned Auth user after profile error:", cleanupErr);
+        }
+        throw profileErr;
       }
     });
   };
@@ -127,12 +186,12 @@ export default function AuthPage({ onSuccess, globalError }: AuthPageProps) {
           <Logo size="lg" className="mx-auto" />
           <div>
             <h2 className="font-display font-extrabold text-2xl text-[var(--text-1)]">
-              {isLogin ? "Sign In to NexCivic" : "Create administrative account"}
+              {isLogin ? "Sign In to NexCivic" : "Create Citizen Account"}
             </h2>
             <p className="text-[11px] text-[var(--text-2)] mt-1.5 leading-relaxed">
               {isLogin 
                 ? "Access your dashboard to report and track municipal incidents real-time." 
-                : "Register your administrative profile and connect to regional wards."}
+                : "Register your citizen profile to report and track civic issues in your municipality."}
             </p>
           </div>
         </div>
@@ -147,6 +206,11 @@ export default function AuthPage({ onSuccess, globalError }: AuthPageProps) {
             ⚠️ {error}
           </div>
         )}
+        {resetMessage && (
+          <div className="p-3 bg-emerald-500/10 border border-emerald-500/25 rounded-xl text-xs text-emerald-400 text-center font-medium">
+            {resetMessage}
+          </div>
+        )}
 
         {isLogin ? (
           <form onSubmit={handleLoginSubmit} className="flex flex-col gap-4">
@@ -159,14 +223,24 @@ export default function AuthPage({ onSuccess, globalError }: AuthPageProps) {
                   required
                   value={loginEmail}
                   onChange={(e) => setLoginEmail(e.target.value)}
-                  placeholder="e.g. resident@mumbai.com"
+                  placeholder="e.g. citizen@example.com"
                   className="pl-9 pr-4 py-3 bg-[rgba(255,255,255,0.02)] border border-gray-700/50 rounded-xl outline-none text-xs focus:border-[var(--cyan)] w-full transition-all text-[var(--text-1)]"
                 />
               </div>
             </div>
 
             <div className="flex flex-col gap-1.5">
-              <label className="text-[10px] uppercase font-bold text-gray-500">Password Code</label>
+              <div className="flex items-center justify-between">
+                <label className="text-[10px] uppercase font-bold text-gray-500">Password</label>
+                <button
+                  type="button"
+                  onClick={handleForgotPassword}
+                  disabled={loading}
+                  className="text-[10px] font-bold text-[var(--cyan)] hover:underline cursor-pointer"
+                >
+                  Forgot Password?
+                </button>
+              </div>
               <div className="relative">
                 <Lock className="absolute left-3 top-3.5 w-4 h-4 text-gray-500" />
                 <input 
@@ -331,10 +405,10 @@ export default function AuthPage({ onSuccess, globalError }: AuthPageProps) {
                     {loading ? (
                       <span className="flex items-center justify-center">
                         <Flame className="w-4 h-4 animate-spin mr-2" />
-                        Provisioning Profile...
+                        Creating Account...
                       </span>
                     ) : (
-                      "Register Profile"
+                      "Create Citizen Account"
                     )}
                   </button>
                 </div>
@@ -347,8 +421,8 @@ export default function AuthPage({ onSuccess, globalError }: AuthPageProps) {
                   <CheckCircle2 className="w-8 h-8" />
                 </div>
                 <div>
-                  <h3 className="font-display font-black text-lg">Verification Successful</h3>
-                  <p className="text-[10px] text-[var(--text-2)] mt-1 max-w-xs">Your administrative credentials have been securely provisioned on Firestore. Login now using the created credentials.</p>
+                  <h3 className="font-display font-black text-lg">Registration Complete</h3>
+                  <p className="text-[10px] text-[var(--text-2)] mt-1 max-w-xs">Your citizen account has been registered securely. Sign in using your created email and password.</p>
                 </div>
 
                 <button

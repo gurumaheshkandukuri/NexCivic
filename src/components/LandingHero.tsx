@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo } from "react";
 import InteractivePlexus from "./InteractivePlexus";
 import {
   ArrowRight,
@@ -22,6 +22,7 @@ import {
   Waves
 } from "lucide-react";
 import { ROLES } from "../constants/roles";
+import { STATUS } from "../constants/status";
 import { Issue, UserProfile } from "../types";
 import { motion } from "motion/react";
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid } from "recharts";
@@ -35,8 +36,8 @@ interface LandingHeroProps {
 }
 
 export default function LandingHero({ users, setActiveTab, user }: LandingHeroProps) {
-  const { issues } = useLiveIssues({ scope: "all" });
-  const [selectedCity, setSelectedCity] = useState("Mumbai");
+  const { issues } = useLiveIssues({ scope: "all", maxResults: 60 });
+  const [selectedCity, setSelectedCity] = useState("Telangana");
 
   // Typewriter effect state hooks
   const [line1, setLine1] = useState("");
@@ -53,8 +54,10 @@ export default function LandingHero({ users, setActiveTab, user }: LandingHeroPr
     let idx1 = 0;
     let idx2 = 0;
     let idx3 = 0;
+    let typingInterval: ReturnType<typeof setInterval> | null = null;
+    let blinkInterval: ReturnType<typeof setInterval> | null = null;
 
-    const interval = setInterval(() => {
+    typingInterval = setInterval(() => {
       if (idx1 < text1.length) {
         setLine1(text1.slice(0, idx1 + 1));
         idx1++;
@@ -68,28 +71,70 @@ export default function LandingHero({ users, setActiveTab, user }: LandingHeroPr
         idx3++;
         setActiveLine(3);
       } else {
-        clearInterval(interval);
+        if (typingInterval) {
+          clearInterval(typingInterval);
+          typingInterval = null;
+        }
         // Blinking caret once completed
-        const blinkInterval = setInterval(() => {
-          setShowCursor((prev) => !prev);
-        }, 500);
-        return () => clearInterval(blinkInterval);
+        if (!blinkInterval) {
+          blinkInterval = setInterval(() => {
+            setShowCursor((prev) => !prev);
+          }, 500);
+        }
       }
     }, 55);
 
-    return () => clearInterval(interval);
+    return () => {
+      if (typingInterval) clearInterval(typingInterval);
+      if (blinkInterval) clearInterval(blinkInterval);
+    };
   }, []);
 
-  // Regional stats for targeting cities
-  const cityStats: { [key: string]: { reported: number; resolved: number; score: number; challenges: string } } = {
-    Mumbai: { reported: 1420, resolved: 1210, score: 85, challenges: "Water logging, Heavy potholes, Waste management" },
-    Delhi: { reported: 1850, resolved: 1480, score: 80, challenges: "Smog & AQI reporting, Infrastructure damage, Power grid" },
-    Bangalore: { reported: 980, resolved: 780, score: 79, challenges: "Traffic light synchronization, Potholes, Water leakages" },
-    Hyderabad: { reported: 750, resolved: 650, score: 86, challenges: "Drainage backups, Public safety lighting, Street litter" },
-    Pune: { reported: 620, resolved: 530, score: 85, challenges: "Trash overflows, Road repairs, Traffic speed control" },
-    Chennai: { reported: 890, resolved: 710, score: 79, challenges: "Monsoon drain desilting, Coastal garbage heaps" },
-    Kolkata: { reported: 1100, resolved: 880, score: 80, challenges: "Traditional sewer blockages, Old streetcars hazards" }
-  };
+  // Compute real-time regional stats strictly from live Firestore issues
+  const cityStats = useMemo(() => {
+    const grouped: Record<string, { reported: number; resolved: number; categories: Record<string, number> }> = {};
+
+    for (const issue of issues) {
+      const regionKey = (issue.district || issue.state || "Other").trim() || "Other";
+      if (!grouped[regionKey]) {
+        grouped[regionKey] = { reported: 0, resolved: 0, categories: {} };
+      }
+      grouped[regionKey].reported += 1;
+      if (issue.status === STATUS.RESOLVED || (issue.status as string) === "RESOLVED") {
+        grouped[regionKey].resolved += 1;
+      }
+      const cat = issue.category || "Civic Infrastructure";
+      grouped[regionKey].categories[cat] = (grouped[regionKey].categories[cat] || 0) + 1;
+    }
+
+    const entries = Object.entries(grouped)
+      .sort((a, b) => b[1].reported - a[1].reported)
+      .slice(0, 7);
+
+    if (entries.length === 0) {
+      return {
+        "Telangana": { reported: 0, resolved: 0, score: 0, challenges: "No issues reported in this region yet." },
+        "Andhra Pradesh": { reported: 0, resolved: 0, score: 0, challenges: "No issues reported in this region yet." }
+      } as Record<string, { reported: number; resolved: number; score: number; challenges: string }>;
+    }
+
+    const result: Record<string, { reported: number; resolved: number; score: number; challenges: string }> = {};
+    for (const [region, data] of entries) {
+      const topCats = Object.entries(data.categories)
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 3)
+        .map(([c]) => c);
+      result[region] = {
+        reported: data.reported,
+        resolved: data.resolved,
+        score: data.reported > 0 ? Math.round((data.resolved / data.reported) * 100) : 0,
+        challenges: topCats.length > 0 ? topCats.join(", ") : "No issues reported in this region yet."
+      };
+    }
+    return result;
+  }, [issues]);
+
+  const activeCity = cityStats[selectedCity] ? selectedCity : Object.keys(cityStats)[0];
 
   const barChartData = Object.keys(cityStats).map((city) => ({
     name: city,
@@ -97,15 +142,17 @@ export default function LandingHero({ users, setActiveTab, user }: LandingHeroPr
     "Resolved Volume": cityStats[city].resolved,
   }));
 
-  // Compute live real-time stats with base mock data
-  const totalIssuesCount = issues.length + 127;
-  const resolvedIssuesCount = issues.filter(i => i.status === "Resolved").length + 89;
-  const activeCitizensCount = users.filter(u => u.role === ROLES.CITIZEN).length + 153;
-  const resolutionRate = Math.round((resolvedIssuesCount / totalIssuesCount) * 100);
+  // Compute live real-time stats strictly from actual data (0 when empty)
+  const totalIssuesCount = issues.length;
+  const resolvedIssuesCount = issues.filter(i => i.status === STATUS.RESOLVED || (i.status as string) === "RESOLVED").length;
+  const activeCitizensCount = users.length > 0
+    ? users.filter(u => u.role === ROLES.CITIZEN).length
+    : new Set(issues.map(i => i.reportedByUID).filter((uid) => Boolean(uid) && uid !== "anonymous")).size;
+  const resolutionRate = totalIssuesCount > 0 ? Math.round((resolvedIssuesCount / totalIssuesCount) * 100) : 0;
 
-  // Top 5 Hot/Trending Issues (by upvotes/confirmCount)
+  // Top 5 Hot/Trending Issues (by communitySupportCount)
   const hotIssues = [...issues]
-    .sort((a, b) => b.confirmCount - a.confirmCount)
+    .sort((a, b) => (b.communitySupportCount ?? 0) - (a.communitySupportCount ?? 0))
     .slice(0, 5);
 
   return (
@@ -148,7 +195,7 @@ export default function LandingHero({ users, setActiveTab, user }: LandingHeroPr
             >
               <span className="block relative">
                 {/* 100% Stable invisible placeholder to anchor layout */}
-                <span className="invisible select-none pointer-events-none">Report Issues.</span>
+                <span aria-hidden="true" className="invisible select-none pointer-events-none">Report Issues.</span>
                 <span className="absolute left-0 top-0 whitespace-nowrap">
                   <span>{line1}</span>
                   {activeLine === 1 && showCursor && (
@@ -158,7 +205,7 @@ export default function LandingHero({ users, setActiveTab, user }: LandingHeroPr
               </span>
               <span className="block relative mt-1.5 md:mt-2.5">
                 {/* 100% Stable invisible placeholder to anchor layout */}
-                <span className="invisible select-none pointer-events-none">Fix Cities.</span>
+                <span aria-hidden="true" className="invisible select-none pointer-events-none">Fix Cities.</span>
                 <span className="absolute left-0 top-0 whitespace-nowrap">
                   <span className="bg-gradient-to-r from-cyan-400 via-indigo-400 to-violet-500 bg-clip-text text-transparent">
                     {line2}
@@ -170,7 +217,7 @@ export default function LandingHero({ users, setActiveTab, user }: LandingHeroPr
               </span>
               <span className="block relative mt-1.5 md:mt-2.5">
                 {/* 100% Stable invisible placeholder to anchor layout */}
-                <span className="invisible select-none pointer-events-none">Build Community.</span>
+                <span aria-hidden="true" className="invisible select-none pointer-events-none">Build Community.</span>
                 <span className="absolute left-0 top-0 whitespace-nowrap">
                   <span>{line3}</span>
                   {activeLine === 3 && showCursor && (
@@ -294,14 +341,14 @@ export default function LandingHero({ users, setActiveTab, user }: LandingHeroPr
               </span>
             </div>
 
-            {/* Metro selector */}
+            {/* Region selector */}
             <div className="flex flex-wrap gap-1">
               {Object.keys(cityStats).map((city) => (
                 <button
                   type="button"
                   key={city}
                   onClick={() => setSelectedCity(city)}
-                  className={`px-2.5 py-1 text-[10px] font-mono font-bold rounded-lg border transition-all cursor-pointer ${selectedCity === city
+                  className={`px-2.5 py-1 text-[10px] font-mono font-bold rounded-lg border transition-all cursor-pointer ${activeCity === city
                       ? "bg-gradient-to-r from-cyan-500 to-indigo-500 text-white border-transparent"
                       : "bg-transparent border-slate-250 dark:border-gray-800/80 text-[var(--text-2)] hover:text-[var(--text-1)] hover:bg-slate-500/5"
                     }`}
@@ -316,29 +363,29 @@ export default function LandingHero({ users, setActiveTab, user }: LandingHeroPr
               <div className="text-center">
                 <span className="block text-[10px] uppercase font-medium text-slate-500 dark:text-gray-400">Reported</span>
                 <span className="text-lg font-mono font-black text-[var(--text-1)] mt-0.5 block">
-                  {cityStats[selectedCity].reported}
+                  {cityStats[activeCity]?.reported ?? 0}
                 </span>
               </div>
               <div className="text-center border-x border-slate-200 dark:border-gray-800/80">
                 <span className="block text-[10px] uppercase font-medium text-slate-500 dark:text-gray-400">Resolved</span>
                 <span className="text-lg font-mono font-black text-green-400 mt-0.5 block">
-                  {cityStats[selectedCity].resolved}
+                  {cityStats[activeCity]?.resolved ?? 0}
                 </span>
               </div>
               <div className="text-center">
                 <span className="block text-[10px] uppercase font-medium text-slate-500 dark:text-gray-400">Rating</span>
                 <span className="text-lg font-mono font-black text-cyan-400 mt-0.5 block">
-                  {cityStats[selectedCity].score}/100
+                  {cityStats[activeCity]?.score ?? 0}/100
                 </span>
               </div>
             </div>
 
             <div className="text-xs text-left">
               <span className="text-[10px] uppercase tracking-wider font-bold text-orange-400 block mb-1">
-                ⚠️ Top Challenges Reported Indigeneously:
+                ⚠️ Top Reported Categories:
               </span>
               <p className="text-[11px] text-[var(--text-2)] italic font-medium leading-relaxed bg-[rgba(255,107,53,0.03)] px-3 py-2 rounded-lg border border-[rgba(255,107,53,0.08)]">
-                "{cityStats[selectedCity].challenges}"
+                "{cityStats[activeCity]?.challenges || "No issues reported in this region yet."}"
               </p>
             </div>
 
@@ -346,27 +393,33 @@ export default function LandingHero({ users, setActiveTab, user }: LandingHeroPr
             <div className="text-left mt-1">
               <div className="flex items-center gap-1.5 text-[10px] uppercase text-cyan-400 font-bold mb-2">
                 <Flame className="w-3 h-3 text-cyan-400" />
-                <span>Active Mumbai Hotspots / Trending</span>
+                <span>Active Hotspots / Trending</span>
               </div>
 
               <div className="flex flex-col gap-1.5">
-                {hotIssues.map((issue) => (
-                  <div
-                    key={issue.complaintId}
-                    onClick={() => setActiveTab("map")}
-                    className="flex items-center justify-between p-2 rounded-xl bg-gray-500/5 hover:bg-[var(--cyan)]/5 border border-transparent hover:border-[var(--cyan)]/10 cursor-pointer transition-all"
-                  >
-                    <div className="flex items-center gap-2">
-                      <span className="w-1.5 h-1.5 rounded-full bg-rose-500 animate-ping" />
-                      <span className="text-[11px] font-semibold text-[var(--text-1)] max-w-[180px] truncate">
-                        {issue.title}
+                {hotIssues.length === 0 ? (
+                  <div className="p-2 text-[11px] text-slate-400 italic">
+                    No active issues reported yet.
+                  </div>
+                ) : (
+                  hotIssues.map((issue) => (
+                    <div
+                      key={issue.uid || issue.complaintId}
+                      onClick={() => setActiveTab("map")}
+                      className="flex items-center justify-between p-2 rounded-xl bg-gray-500/5 hover:bg-[var(--cyan)]/5 border border-transparent hover:border-[var(--cyan)]/10 cursor-pointer transition-all"
+                    >
+                      <div className="flex items-center gap-2">
+                        <span className="w-1.5 h-1.5 rounded-full bg-rose-500 animate-ping" />
+                        <span className="text-[11px] font-semibold text-[var(--text-1)] max-w-[180px] truncate">
+                          {issue.title}
+                        </span>
+                      </div>
+                      <span className="text-[9px] font-mono font-bold bg-[rgba(255,45,107,0.1)] text-rose-400 px-1.5 py-0.5 rounded-md">
+                        ⚠️ {issue.communitySupportCount ?? 0} votes
                       </span>
                     </div>
-                    <span className="text-[9px] font-mono font-bold bg-[rgba(255,45,107,0.1)] text-rose-400 px-1.5 py-0.5 rounded-md">
-                      ⚠️ {issue.communitySupportCount} votes
-                    </span>
-                  </div>
-                ))}
+                  ))
+                )}
               </div>
             </div>
 

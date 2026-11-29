@@ -1,7 +1,10 @@
 [
   {
-    "origin": ["*"],
-    "method": ["GET", "HEAD", "PUT", "POST", "DELETE", "OPTIONS"],
+    "origin": [
+      "https://nexcivic-49dbe.web.app",
+      "https://nexcivic-49dbe.firebaseapp.com"
+    ],
+    "method": ["GET", "HEAD", "PUT", "POST", "OPTIONS"],
     "maxAgeSeconds": 3600
   }
 ]

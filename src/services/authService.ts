@@ -6,7 +6,8 @@ import {
   signInWithPopup,
   GoogleAuthProvider,
   setPersistence,
-  browserLocalPersistence
+  browserLocalPersistence,
+  sendPasswordResetEmail
 } from "firebase/auth";
 
 export const authService = {
@@ -17,6 +18,9 @@ export const authService = {
   signup: async (email: string, pass: string) => {
     await setPersistence(auth, browserLocalPersistence);
     return createUserWithEmailAndPassword(auth, email, pass);
+  },
+  resetPassword: async (email: string) => {
+    return sendPasswordResetEmail(auth, email);
   },
   logout: async () => {
     return signOut(auth);

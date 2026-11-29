@@ -1,17 +1,57 @@
-// NexCivic File Upload Validation & Canvas Image Compressor (Hardened)
+// NexCivic File Upload Validation & Canvas Image Compressor (Hardened with Magic Bytes)
 
 export interface FileValidationResult {
   isValid: boolean;
   error?: string;
 }
 
-const ALLOWED_MIME_TYPES = ["image/jpeg", "image/png", "image/webp"];
+const ALLOWED_MIME_TYPES = ["image/jpeg", "image/jpg", "image/png", "image/webp"];
 const ALLOWED_EXTENSIONS = [".jpg", ".jpeg", ".png", ".webp"];
 const MAX_FILE_SIZE_BYTES = 5 * 1024 * 1024; // 5MB limit
 const COMPRESSION_THRESHOLD_BYTES = 1 * 1024 * 1024; // 1MB threshold
 
 /**
- * Validates image file type, size, extension, double extension, 0-byte check, and corruption check
+ * Verifies actual file binary header magic bytes against JPEG, PNG, or WebP signatures
+ */
+async function hasValidImageMagicBytes(file: File): Promise<boolean> {
+  try {
+    const headerBuffer = await file.slice(0, 12).arrayBuffer();
+    const bytes = new Uint8Array(headerBuffer);
+    if (bytes.length < 4) return false;
+
+    // JPEG: FF D8 FF
+    const isJpeg = bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+    // PNG: 89 50 4E 47 0D 0A 1A 0A
+    const isPng =
+      bytes.length >= 8 &&
+      bytes[0] === 0x89 &&
+      bytes[1] === 0x50 &&
+      bytes[2] === 0x4e &&
+      bytes[3] === 0x47 &&
+      bytes[4] === 0x0d &&
+      bytes[5] === 0x0a &&
+      bytes[6] === 0x1a &&
+      bytes[7] === 0x0a;
+    // WebP: RIFF....WEBP
+    const isWebp =
+      bytes.length >= 12 &&
+      bytes[0] === 0x52 &&
+      bytes[1] === 0x49 &&
+      bytes[2] === 0x46 &&
+      bytes[3] === 0x46 &&
+      bytes[8] === 0x57 &&
+      bytes[9] === 0x45 &&
+      bytes[10] === 0x42 &&
+      bytes[11] === 0x50;
+
+    return isJpeg || isPng || isWebp;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Validates image file type, size, extension, double extension, 0-byte check, magic bytes, and corruption check
  */
 export async function validateImageFile(file: File): Promise<FileValidationResult> {
   if (!file) {
@@ -47,7 +87,8 @@ export async function validateImageFile(file: File): Promise<FileValidationResul
   }
 
   // 4. Exact Extension Check
-  const ext = file.name.slice(file.name.lastIndexOf(".")).toLowerCase();
+  const lastDotIdx = file.name.lastIndexOf(".");
+  const ext = lastDotIdx !== -1 ? file.name.slice(lastDotIdx).toLowerCase() : "";
   if (!ALLOWED_EXTENSIONS.includes(ext)) {
     return { 
       isValid: false, 
@@ -63,7 +104,16 @@ export async function validateImageFile(file: File): Promise<FileValidationResul
     };
   }
 
-  // 6. Corrupted Image & Dimension Check via Image Element
+  // 6. Magic-Byte Signature Verification
+  const validSignature = await hasValidImageMagicBytes(file);
+  if (!validSignature) {
+    return {
+      isValid: false,
+      error: "Invalid or spoofed file content. File bytes do not match a valid JPEG, PNG, or WebP image."
+    };
+  }
+
+  // 7. Corrupted Image & Dimension Check via Image Element
   return new Promise((resolve) => {
     const img = new Image();
     const objectUrl = URL.createObjectURL(file);
@@ -95,7 +145,6 @@ export async function compressImageIfNeeded(
   maxHeight: number = 1080, 
   quality: number = 0.8
 ): Promise<File> {
-  // Only compress if larger than 1MB
   if (file.size <= COMPRESSION_THRESHOLD_BYTES) {
     return file;
   }

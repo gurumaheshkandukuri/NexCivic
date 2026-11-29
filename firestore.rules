@@ -1,46 +1,91 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    
-    // Helper function to fetch the requesting user's profile
+
+    // Safe helper functions preventing null-dereference when user profile is absent
+    function getUserDoc() {
+      return request.auth != null
+        ? get(/databases/$(database)/documents/users/$(request.auth.uid))
+        : null;
+    }
+
     function getUserData() {
-      let docSnap = get(/databases/$(database)/documents/users/$(request.auth.uid));
+      let docSnap = getUserDoc();
       return docSnap != null ? docSnap.data : null;
     }
 
     function isCitizen() {
       let data = getUserData();
-      return data != null && (data.role == 'CITIZEN' || data.role == 'Citizen');
+      return data != null && ('role' in data) &&
+        (data.role == 'CITIZEN' || data.role == 'Citizen');
     }
 
     function isFieldInspector() {
       let data = getUserData();
-      return data != null && (data.role == 'FIELD_INSPECTOR' || data.role == 'FieldInspector');
+      return data != null && ('role' in data) &&
+        (data.role == 'FIELD_INSPECTOR' || data.role == 'FieldInspector');
     }
 
     function isMunicipalityHQ() {
       let data = getUserData();
-      return data != null && (data.role == 'MUNICIPALITY_HQ' || data.role == 'MunicipalityHQ' || data.role == 'MunicipalityMgr');
+      return data != null && ('role' in data) &&
+        (data.role == 'MUNICIPALITY_HQ' || data.role == 'MunicipalityHQ' || data.role == 'MunicipalityMgr');
+    }
+
+    function getAssignedState() {
+      let data = getUserData();
+      return (data != null && ('assignedState' in data)) ? data.assignedState : null;
+    }
+
+    function getAssignedDistrict() {
+      let data = getUserData();
+      return (data != null && ('assignedDistrict' in data)) ? data.assignedDistrict : null;
     }
 
     // USERS Collection & Notification Preferences
     match /users/{userId} {
+      // Owner or same-state Municipality HQ only (prevents Citizen/Inspector PII harvesting)
       allow read: if request.auth != null && (
         request.auth.uid == userId ||
-        isFieldInspector() ||
-        isMunicipalityHQ()
+        (isMunicipalityHQ() && getAssignedState() != null &&
+          ('assignedState' in resource.data) &&
+          resource.data.assignedState == getAssignedState())
       );
 
-      // User profile edits: user can update own profile, but role field is immutable
-      allow create: if request.auth != null && request.auth.uid == userId;
+      // Strict Citizen-only self-registration with optional AP/TS home jurisdiction: zero privilege escalation
+      allow create: if request.auth != null &&
+        request.auth.uid == userId &&
+        request.resource.data.uid == request.auth.uid &&
+        request.resource.data.role == 'CITIZEN' &&
+        (request.resource.data.assignedState == null ||
+          request.resource.data.assignedState in ['Andhra Pradesh', 'Telangana']) &&
+        (request.resource.data.assignedDistrict == null ||
+          request.resource.data.assignedDistrict is string) &&
+        request.resource.data.assignedULBs is list &&
+        request.resource.data.assignedULBs.size() <= 1 &&
+        (request.resource.data.assignedULBs.size() == 0 ||
+          request.resource.data.assignedULBs[0] is string) &&
+        request.resource.data.xp == 0 &&
+        request.resource.data.badges is list &&
+        request.resource.data.badges.size() == 0 &&
+        request.resource.data.isActive == true;
+
+      // Owner can update non-privileged fields only; same-state HQ cannot mutate role or assignedState
       allow update: if request.auth != null && (
-        (request.auth.uid == userId && (
-          !request.resource.data.keys().hasAny(['role']) ||
-          request.resource.data.role == resource.data.role
-        )) ||
-        isMunicipalityHQ()
+        (request.auth.uid == userId &&
+          request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['name', 'phone', 'avatar', 'lastLogin', 'notificationPreferences'])
+        ) ||
+        (isMunicipalityHQ() && getAssignedState() != null &&
+          ('assignedState' in resource.data) &&
+          resource.data.assignedState == getAssignedState() &&
+          request.resource.data.role == resource.data.role &&
+          request.resource.data.assignedState == resource.data.assignedState
+        )
       );
-      allow delete: if request.auth != null && isMunicipalityHQ();
+
+      // Disallow client-side profile deletion (manage via Admin SDK)
+      allow delete: if false;
 
       match /notificationPreferences/{prefId} {
         allow read, write: if request.auth != null && request.auth.uid == userId;
@@ -51,81 +96,157 @@ service cloud.firestore {
       allow read, write: if request.auth != null && request.auth.uid == userId;
     }
 
-    // ISSUES Collection (Least-Privilege Security Architecture)
+    // NON-PII ROUTING DIRECTORY (Admin SDK seeded; no emails/phones stored)
+    match /inspector_directory/{dirId} {
+      allow read: if request.auth != null;
+      allow write: if false;
+    }
+
+    match /hq_directory/{stateKey} {
+      allow read: if request.auth != null;
+      allow write: if false;
+    }
+
+    // ISSUES Collection (Strict Citizen / District / State Isolation)
     match /issues/{issueId} {
-      // Least-privilege role-based read permissions:
-      // 1. Landing Page public map / Anonymous visitors: can read only public/anonymous complaints
-      // 2. Citizens: can read public complaints or complaints reported by themselves
-      // 3. Field Inspectors: can read complaints assigned to them or within their assigned district
-      // 4. Municipality HQ: can read complaints within their assigned state jurisdiction
       allow read: if (
         resource.data.isPublic == true ||
-        resource.data.reportedByUID == 'anonymous' ||
         (request.auth != null && (
-          (isCitizen() && (resource.data.reportedByUID == request.auth.uid || resource.data.isPublic == true)) ||
-          (isFieldInspector() && (resource.data.assignedInspectorUID == request.auth.uid || resource.data.district == getUserData().assignedDistrict || resource.data.isPublic == true)) ||
-          (isMunicipalityHQ() && (resource.data.state == getUserData().assignedState || getUserData().assignedState == null || resource.data.isPublic == true || isMunicipalityHQ()))
+          (isCitizen() && resource.data.reportedByUID == request.auth.uid) ||
+          (isFieldInspector() && (
+            resource.data.assignedInspectorUID == request.auth.uid ||
+            (getAssignedState() != null && getAssignedDistrict() != null &&
+              resource.data.state == getAssignedState() &&
+              resource.data.district == getAssignedDistrict())
+          )) ||
+          (isMunicipalityHQ() && getAssignedState() != null &&
+            resource.data.state == getAssignedState())
         ))
       );
 
-      // Citizens can create complaints
-      allow create: if request.auth != null;
-
-      // Update logic: Citizens cannot modify protected immutable fields
-      allow update: if request.auth != null && (
-        isMunicipalityHQ() ||
-        (isFieldInspector() && resource.data.assignedInspectorUID == request.auth.uid) ||
-        (isCitizen() && resource.data.reportedByUID == request.auth.uid &&
-          request.resource.data.reportedByUID == resource.data.reportedByUID &&
-          request.resource.data.complaintId == resource.data.complaintId &&
-          request.resource.data.createdAt == resource.data.createdAt
+      allow create: if request.auth != null && (
+        (isCitizen() &&
+          request.resource.data.reportedByUID == request.auth.uid &&
+          request.resource.data.status in ['Submitted', 'Assigned'] &&
+          request.resource.data.state in ['Andhra Pradesh', 'Telangana']
+        ) ||
+        (isMunicipalityHQ() &&
+          getAssignedState() != null &&
+          request.resource.data.state == getAssignedState() &&
+          request.resource.data.state in ['Andhra Pradesh', 'Telangana'] &&
+          request.resource.data.reportedByUID == request.auth.uid
         )
       );
 
-      allow delete: if request.auth != null && isMunicipalityHQ();
+      allow update: if request.auth != null && (
+        // Same-state Municipality HQ
+        (isMunicipalityHQ() && getAssignedState() != null &&
+          resource.data.state == getAssignedState() &&
+          request.resource.data.state == resource.data.state
+        ) ||
+        // Assigned or district-matched Field Inspector within assigned state
+        (isFieldInspector() && getAssignedState() != null &&
+          resource.data.state == getAssignedState() &&
+          (resource.data.assignedInspectorUID == request.auth.uid ||
+            (getAssignedDistrict() != null && resource.data.district == getAssignedDistrict())) &&
+          request.resource.data.state == resource.data.state &&
+          request.resource.data.district == resource.data.district &&
+          request.resource.data.reportedByUID == resource.data.reportedByUID
+        ) ||
+        // Citizen owner: ratings, comments, and visibility only
+        (isCitizen() && resource.data.reportedByUID == request.auth.uid &&
+          request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['rating', 'ratingFeedback', 'comments', 'isPublic', 'updatedAt', 'lastUpdatedBy', 'lastUpdatedAt'])
+        ) ||
+        // Citizen community upvote (confirmIssue) on public issues (+1 strictly)
+        (isCitizen() && resource.data.isPublic == true &&
+          request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['communitySupportCount', 'priority', 'hotScore', 'updatedAt', 'lastUpdatedBy', 'lastUpdatedAt']) &&
+          (
+            ('communitySupportCount' in resource.data &&
+              resource.data.communitySupportCount is number &&
+              request.resource.data.communitySupportCount == resource.data.communitySupportCount + 1) ||
+            ((!('communitySupportCount' in resource.data) || resource.data.communitySupportCount == null) &&
+              request.resource.data.communitySupportCount == 1)
+          ) &&
+          request.resource.data.lastUpdatedBy == request.auth.uid
+        )
+      );
+
+      allow delete: if request.auth != null &&
+        isMunicipalityHQ() &&
+        getAssignedState() != null &&
+        resource.data.state == getAssignedState();
     }
 
-    // NOTIFICATIONS Collection
+    // IDEMPOTENT UPVOTES (/issue_supports/{issueId}_{uid})
+    match /issue_supports/{supportId} {
+      allow read: if request.auth != null;
+      allow create: if request.auth != null &&
+        isCitizen() &&
+        supportId == (request.resource.data.issueId + '_' + request.auth.uid) &&
+        request.resource.data.userId == request.auth.uid &&
+        !exists(/databases/$(database)/documents/issue_supports/$(supportId));
+      allow update, delete: if false;
+    }
+
+    // NOTIFICATIONS Collection (Scoped to recipientUID or state-isolated HQ broadcast)
     match /notifications/{notificationId} {
-      // Users can read & update their own notifications (or HQ for broadcast)
       allow read: if request.auth != null && (
         resource.data.recipientUID == request.auth.uid ||
-        resource.data.userUID == request.auth.uid ||
-        resource.data.targetUID == request.auth.uid ||
-        (resource.data.recipientUID == 'MUNICIPALITY_HQ_ALL' && isMunicipalityHQ())
+        (resource.data.recipientUID == 'MUNICIPALITY_HQ_ALL' &&
+          isMunicipalityHQ() &&
+          getAssignedState() != null &&
+          (!('state' in resource.data) || resource.data.state == null || resource.data.state == getAssignedState()))
       );
-      
-      allow create: if request.auth != null;
-      allow update: if request.auth != null && (
+
+      allow create: if request.auth != null &&
+        ('recipientUID' in request.resource.data) &&
+        request.resource.data.recipientUID is string &&
+        request.resource.data.recipientUID.size() > 0;
+
+      allow update, delete: if request.auth != null && (
         resource.data.recipientUID == request.auth.uid ||
-        resource.data.userUID == request.auth.uid ||
-        resource.data.targetUID == request.auth.uid ||
-        (resource.data.recipientUID == 'MUNICIPALITY_HQ_ALL' && isMunicipalityHQ())
-      );
-      allow delete: if request.auth != null && (
-        resource.data.recipientUID == request.auth.uid ||
-        resource.data.userUID == request.auth.uid ||
-        resource.data.targetUID == request.auth.uid ||
-        (resource.data.recipientUID == 'MUNICIPALITY_HQ_ALL' && isMunicipalityHQ())
+        (resource.data.recipientUID == 'MUNICIPALITY_HQ_ALL' &&
+          isMunicipalityHQ() &&
+          getAssignedState() != null &&
+          (!('state' in resource.data) || resource.data.state == null || resource.data.state == getAssignedState()))
       );
     }
 
-    // AUDIT_LOGS Collection (Append-Only)
+    // AUDIT_LOGS Collection (Append-Only, authenticated actor binding)
     match /audit_logs/{logId} {
       allow read: if request.auth != null && isMunicipalityHQ();
-      allow create: if request.auth != null;
-      allow update, delete: if false; // Immutable audit logs
-    }
-
-    // COUNTERS Collection
-    match /counters/{counterId} {
-      allow read, write: if request.auth != null;
-    }
-
-    // ISSUE_SUPPORTS Collection
-    match /issue_supports/{supportId} {
-      allow read, create: if request.auth != null;
+      allow create: if request.auth != null &&
+        request.resource.data.userUID == request.auth.uid;
       allow update, delete: if false;
+    }
+
+    // ACTIVITY_LOG Collection (Append-Only for operational staff)
+    match /activity_log/{logId} {
+      allow read: if request.auth != null && isMunicipalityHQ();
+      allow create: if request.auth != null && (isFieldInspector() || isMunicipalityHQ());
+      allow update, delete: if false;
+    }
+
+    // COUNTERS Collection (Monotonic +1 increments only)
+    match /counters/{counterId} {
+      allow read: if request.auth != null;
+      allow create: if request.auth != null &&
+        request.resource.data.currentSequence == 1;
+      allow update: if request.auth != null &&
+        ('currentSequence' in resource.data) &&
+        request.resource.data.currentSequence == resource.data.currentSequence + 1;
+      allow delete: if false;
+    }
+
+    // IMPORT_BATCHES & SURVEY_RESPONSES (HQ-only)
+    match /import_batches/{batchId} {
+      allow read, write: if request.auth != null && isMunicipalityHQ();
+    }
+
+    match /survey_responses/{respId} {
+      allow read, write: if request.auth != null && isMunicipalityHQ();
     }
   }
 }

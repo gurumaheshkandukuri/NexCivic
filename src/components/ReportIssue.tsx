@@ -16,12 +16,14 @@ import {
 
 import { UserProfile, Issue } from "../types";
 import { useLiveIssues } from "../hooks/useLiveIssues";
-import { createIssue, confirmIssue } from "../services/issueService";
+import { createIssue, confirmIssue, IssueValidationError } from "../services/issueService";
 import { enqueueComplaint } from "../services/offlineQueue";
 import confetti from "canvas-confetti";
 import { locationData } from "../constants/locations";
 import { getResilientCurrentPosition } from "../utils/geolocationHelper";
 import { generateDHashFromImage, computeImageDHash, compareImageHashes } from "../services/imageSimilarityEngine";
+import { validateComplaintInput, sanitizeString } from "../utils/validation";
+import { validateImageFile, compressImageIfNeeded } from "../utils/fileValidation";
 
 declare const L: any;
 
@@ -276,54 +278,96 @@ export default function ReportIssue({ user, onSuccess, setActiveTab }: ReportIss
     e.preventDefault();
   };
 
-  const processImageFile = (file: File) => {
+  const processImageFile = async (file: File) => {
     if (!file) return;
-    setImageFile(file);
+    const validation = await validateImageFile(file);
+    if (!validation.isValid) {
+      setErrors((prev) => ({
+        ...prev,
+        image: validation.error || "Invalid image file. Only JPEG, PNG, or WebP up to 5MB is allowed."
+      }));
+      if (fileInputRef.current) fileInputRef.current.value = "";
+      return;
+    }
+
+    setErrors((prev) => {
+      const next = { ...prev };
+      delete next.image;
+      return next;
+    });
     setUploading(true);
 
-    const reader = new FileReader();
-    reader.onloadend = () => {
-      const img = new Image();
-      img.onload = () => {
-        // Generate dHash for image similarity comparison
-        try {
-          const hash = generateDHashFromImage(img);
-          setCurrentImageHash(hash);
-        } catch (err) {
-          console.warn("Could not generate dHash for uploaded image:", err);
-        }
+    try {
+      const compressedFile = await compressImageIfNeeded(file, 1280, 960, 0.75);
+      setImageFile(compressedFile);
 
-        const canvas = document.createElement("canvas");
-        let width = img.width;
-        let height = img.height;
-        
-        const MAX_DIMENSION = 800;
-        if (width > height && width > MAX_DIMENSION) {
-          height *= MAX_DIMENSION / width;
-          width = MAX_DIMENSION;
-        } else if (height > MAX_DIMENSION) {
-          width *= MAX_DIMENSION / height;
-          height = MAX_DIMENSION;
-        }
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        const img = new Image();
+        img.onload = () => {
+          // Generate dHash for image similarity comparison
+          try {
+            const hash = generateDHashFromImage(img);
+            setCurrentImageHash(hash);
+          } catch (err) {
+            console.warn("Could not generate dHash for uploaded image:", err);
+          }
 
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext("2d");
-        if (ctx) {
-          ctx.drawImage(img, 0, 0, width, height);
-          setImage(canvas.toDataURL("image/jpeg", 0.6));
-        } else {
-          setImage(reader.result as string);
-        }
+          const canvas = document.createElement("canvas");
+          let width = img.width;
+          let height = img.height;
+
+          const MAX_DIMENSION = 800;
+          if (width > height && width > MAX_DIMENSION) {
+            height *= MAX_DIMENSION / width;
+            width = MAX_DIMENSION;
+          } else if (height > MAX_DIMENSION) {
+            width *= MAX_DIMENSION / height;
+            height = MAX_DIMENSION;
+          }
+
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext("2d");
+          if (ctx) {
+            ctx.drawImage(img, 0, 0, width, height);
+            let dataUrl = canvas.toDataURL("image/jpeg", 0.6);
+            if (dataUrl.length > 250 * 1024) {
+              dataUrl = canvas.toDataURL("image/jpeg", 0.45);
+            }
+            setImage(dataUrl);
+          } else {
+            setErrors((prev) => ({
+              ...prev,
+              image: "Failed to process image in browser canvas."
+            }));
+          }
+          setUploading(false);
+        };
+        img.onerror = () => {
+          setErrors((prev) => ({
+            ...prev,
+            image: "Could not decode uploaded image."
+          }));
+          setUploading(false);
+        };
+        img.src = reader.result as string;
+      };
+      reader.onerror = () => {
+        setErrors((prev) => ({
+          ...prev,
+          image: "Failed to read selected image file."
+        }));
         setUploading(false);
       };
-      img.onerror = () => {
-        setImage(reader.result as string);
-        setUploading(false);
-      };
-      img.src = reader.result as string;
-    };
-    reader.readAsDataURL(file);
+      reader.readAsDataURL(compressedFile);
+    } catch {
+      setErrors((prev) => ({
+        ...prev,
+        image: "Failed to compress and process image."
+      }));
+      setUploading(false);
+    }
   };
 
   const handleDrop = (e: React.DragEvent) => {
@@ -380,11 +424,12 @@ export default function ReportIssue({ user, onSuccess, setActiveTab }: ReportIss
       const ctx = canvas.getContext("2d");
       if (ctx) {
         ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-        canvas.toBlob((blob) => {
+        canvas.toBlob(async (blob) => {
           if (blob) {
-            setImageFile(blob);
-            const dataUrl = canvas.toDataURL("image/jpeg");
-            setImage(dataUrl);
+            const capturedFile = new File([blob], `capture_${Date.now()}.jpg`, {
+              type: "image/jpeg"
+            });
+            await processImageFile(capturedFile);
             stopCamera();
             setShowCameraPreview(false);
           }
@@ -489,6 +534,10 @@ export default function ReportIssue({ user, onSuccess, setActiveTab }: ReportIss
 
     L.tileLayer(tileUrl).addTo(map);
 
+    const initResizeTimer = setTimeout(() => {
+      map.invalidateSize();
+    }, 150);
+
     const liveIconHtml = `
       <div style="position: relative; display: flex; align-items: center; justify-content: center;">
         <div style="
@@ -523,6 +572,7 @@ export default function ReportIssue({ user, onSuccess, setActiveTab }: ReportIss
     liveMarkerRef.current = marker;
 
     return () => {
+      clearTimeout(initResizeTimer);
       if (mapRef.current) {
         mapRef.current.remove();
         mapRef.current = null;
@@ -532,8 +582,12 @@ export default function ReportIssue({ user, onSuccess, setActiveTab }: ReportIss
 
   // Align map viewport with precise GPS coordinates and show nearby issues
   useEffect(() => {
+    let gpsResizeTimer: ReturnType<typeof setTimeout> | undefined;
     if (mapRef.current) {
       mapRef.current.setView([lat, lng], 15);
+      gpsResizeTimer = setTimeout(() => {
+        mapRef.current?.invalidateSize();
+      }, 150);
       
       // Render nearby issues within 200m
       const R = 6371e3; // metres
@@ -581,8 +635,12 @@ export default function ReportIssue({ user, onSuccess, setActiveTab }: ReportIss
             iconAnchor: [6, 6]
           });
           
+          const nearbyPopup = document.createElement("div");
+          nearbyPopup.style.fontSize = "10px";
+          nearbyPopup.style.fontWeight = "bold";
+          nearbyPopup.textContent = `Nearby: ${issue.title || "Civic Issue"}`;
           L.marker([issue.latitude, issue.longitude], { icon: customIcon, className: "nearby-issue-marker" })
-           .bindPopup(`<div style="font-size: 10px; font-weight: bold;">Nearby: ${issue.title}</div>`)
+           .bindPopup(nearbyPopup)
            .addTo(mapRef.current);
         }
       });
@@ -590,14 +648,29 @@ export default function ReportIssue({ user, onSuccess, setActiveTab }: ReportIss
     if (liveMarkerRef.current) {
       liveMarkerRef.current.setLatLng([lat, lng]);
     }
+    return () => {
+      if (gpsResizeTimer) clearTimeout(gpsResizeTimer);
+    };
   }, [lat, lng, issues]);
 
   const proceedWithSubmission = async () => {
     setLoading(true);
+    setErrors((prev) => {
+      const next = { ...prev };
+      delete next.form;
+      return next;
+    });
+
+    const cleanTitle = sanitizeString(title);
+    const cleanDescription = sanitizeString(description);
+    const cleanLandmark = sanitizeString(landmark);
+    const cleanAddress = sanitizeString(
+      address || `${cleanLandmark ? cleanLandmark + ", " : ""}${district}, ${ulb}`
+    );
 
     const issuePayload = {
-      title,
-      description,
+      title: cleanTitle,
+      description: cleanDescription,
       category,
       priority,
       status: "Open",
@@ -607,11 +680,10 @@ export default function ReportIssue({ user, onSuccess, setActiveTab }: ReportIss
       state: state,
       ulb: ulb,
       area: ulb,
-      landmark: landmark,
-      address: address || `${landmark ? landmark + ", " : ""}${district}, ${ulb}`,
+      landmark: cleanLandmark,
+      address: cleanAddress,
       reportedByUID: user.uid,
-      reportedByName: user.name,
-      assignedInspectorEmail: user.email,
+      reportedByName: sanitizeString(user.name),
       communitySupportCount: 0,
       inspectionImages: [],
       resolutionImages: [],
@@ -631,16 +703,15 @@ export default function ReportIssue({ user, onSuccess, setActiveTab }: ReportIss
       } else {
         const res = await createIssue(issuePayload as any);
         if (!res) {
-          console.warn("[ReportIssue] createIssue returned undefined. Falling back to offline queue...");
-          const queued = await enqueueComplaint(issuePayload);
-          setIsOfflineSubmitted(true);
-          setCreatedId(queued ? queued.id : "OFFLINE-QUEUED");
-          setSuccess(true);
-        } else {
-          setIsOfflineSubmitted(false);
-          setCreatedId(res.id);
-          setSuccess(true);
+          setErrors((prev) => ({
+            ...prev,
+            form: "Unable to submit complaint right now. Please try again."
+          }));
+          return;
         }
+        setIsOfflineSubmitted(false);
+        setCreatedId(res.id);
+        setSuccess(true);
       }
 
       // confetti celebration
@@ -655,7 +726,43 @@ export default function ReportIssue({ user, onSuccess, setActiveTab }: ReportIss
         setActiveTab("dashboard");
       }, 4000);
 
-    } catch (err) {
+    } catch (err: any) {
+      if (err instanceof IssueValidationError) {
+        setErrors((prev) => ({ ...prev, form: err.message }));
+        return;
+      }
+
+      const code = String(err?.code || "").toLowerCase();
+      const message = String(err?.message || "");
+      const isNonRetryableError =
+        code.includes("permission-denied") ||
+        code.includes("unauthenticated") ||
+        code.includes("invalid-argument") ||
+        /missing or insufficient permissions|permission-denied|unauthenticated|invalid-argument/i.test(message);
+
+      const isGenuineNetworkFailure =
+        !isNonRetryableError &&
+        (
+          !navigator.onLine ||
+          code.includes("unavailable") ||
+          code.includes("network-request-failed") ||
+          (code.includes("failed-precondition") && /network|offline/i.test(message)) ||
+          /failed to fetch|networkerror|network error|offline/i.test(message)
+        );
+
+      if (!isGenuineNetworkFailure) {
+        let userMessage = "Unable to submit complaint. Please verify your details and try again.";
+        if (code.includes("permission-denied") || /permission/i.test(message)) {
+          userMessage = "Permission denied: please sign in as a Citizen and verify your Andhra Pradesh/Telangana location fields.";
+        } else if (code.includes("unauthenticated")) {
+          userMessage = "Your session has expired. Please sign in again before submitting.";
+        } else if (code.includes("invalid-argument")) {
+          userMessage = "Invalid complaint details or oversized image attachment. Please review and try again.";
+        }
+        setErrors((prev) => ({ ...prev, form: userMessage }));
+        return;
+      }
+
       console.error("[ReportIssue] Submission network error, attempting offline queue fallback:", err);
       try {
         const queued = await enqueueComplaint(issuePayload);
@@ -664,6 +771,10 @@ export default function ReportIssue({ user, onSuccess, setActiveTab }: ReportIss
         setSuccess(true);
       } catch (queueErr) {
         console.error("[ReportIssue] Offline queue fallback failed:", queueErr);
+        setErrors((prev) => ({
+          ...prev,
+          form: "Unable to save complaint while offline. Please check browser storage permissions and retry."
+        }));
       }
     } finally {
       setLoading(false);
@@ -674,7 +785,33 @@ export default function ReportIssue({ user, onSuccess, setActiveTab }: ReportIss
   // Submit Issue
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!title) return;
+
+    const validation = validateComplaintInput({
+      title,
+      description,
+      category,
+      priority,
+      landmark,
+      district,
+      state,
+      ulb,
+      latitude: lat,
+      longitude: lng
+    });
+    if (!validation.isValid) {
+      setErrors((prev) => ({
+        ...prev,
+        ...(validation.errors || {}),
+        form: Object.values(validation.errors || {})[0] || "Please fix the highlighted validation errors before submitting."
+      }));
+      return;
+    }
+
+    setErrors((prev) => {
+      const next = { ...prev };
+      delete next.form;
+      return next;
+    });
 
     if (similarIssue && !showDuplicateModal) {
       setShowDuplicateModal(true);
@@ -686,7 +823,7 @@ export default function ReportIssue({ user, onSuccess, setActiveTab }: ReportIss
 
   const handleUpvoteDuplicate = async () => {
     if (!similarIssue) return;
-    await confirmIssue(similarIssue.id || "", user.uid, user.name);
+    await confirmIssue(similarIssue.uid || (similarIssue as any).id || "", user.uid, user.name);
     confetti({ particleCount: 30 });
     onSuccess();
     setActiveTab("dashboard");
@@ -742,7 +879,7 @@ export default function ReportIssue({ user, onSuccess, setActiveTab }: ReportIss
       <div className="text-left mb-10">
         <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[var(--cyan)]/10 text-[var(--cyan)] font-bold text-[10px] uppercase font-mono">
           <FileText className="w-3.5 h-3.5" />
-          <span>New administrative report</span>
+          <span>New civic report</span>
         </div>
         <h2 className="font-display font-extrabold text-3xl md:text-4xl text-[var(--text-1)] mt-2">
           Report a Civic Grievance
@@ -861,7 +998,7 @@ export default function ReportIssue({ user, onSuccess, setActiveTab }: ReportIss
                 type="file" 
                 ref={fileInputRef} 
                 className="hidden" 
-                accept="image/*" 
+                accept="image/jpeg,image/png,image/webp" 
                 onChange={handleFileSelect} 
               />
 
@@ -883,10 +1020,16 @@ export default function ReportIssue({ user, onSuccess, setActiveTab }: ReportIss
                     Drag & drop issue photo or click to browse
                   </div>
                   <p className="text-[10px] text-gray-500">
-                    JPEG, PNG or HEIC format, Max 15MB
+                    JPEG, PNG or WebP format, Max 5MB
                   </p>
                 </div>
               )}
+            </div>
+          )}
+
+          {errors.image && (
+            <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/30 text-xs text-red-400 font-semibold text-left">
+              {errors.image}
             </div>
           )}
 
@@ -943,6 +1086,7 @@ export default function ReportIssue({ user, onSuccess, setActiveTab }: ReportIss
               placeholder="e.g., Deep Sewer Grid Overflow"
               className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-gray-800 hover:border-slate-300 dark:hover:border-slate-600 focus:border-[var(--cyan)] dark:focus:border-[var(--cyan)] outline-none text-xs text-[var(--text-1)] w-full transition-all"
             />
+            {errors.title && <span className="text-red-500 text-[10px] font-bold">{errors.title}</span>}
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -1119,6 +1263,7 @@ export default function ReportIssue({ user, onSuccess, setActiveTab }: ReportIss
               placeholder="Describe the nature of the issue with appropriate landmark details..."
               className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-gray-800 hover:border-slate-300 dark:hover:border-slate-600 focus:border-[var(--cyan)] dark:focus:border-[var(--cyan)] outline-none text-xs text-[var(--text-1)] w-full transition-all resize-none"
             />
+            {errors.description && <span className="text-red-500 text-[10px] font-bold">{errors.description}</span>}
           </div>
 
           {/* DUPLICATE WARNING BAR */}
@@ -1135,6 +1280,13 @@ export default function ReportIssue({ user, onSuccess, setActiveTab }: ReportIss
               >
                 Inspect
               </button>
+            </div>
+          )}
+
+          {errors.form && (
+            <div className="p-3 bg-rose-500/10 border border-rose-500/30 rounded-xl flex items-center gap-2 text-xs text-rose-400 font-semibold">
+              <AlertTriangle className="w-4 h-4 shrink-0 text-rose-400" />
+              <span>{errors.form}</span>
             </div>
           )}
 
@@ -1193,7 +1345,7 @@ export default function ReportIssue({ user, onSuccess, setActiveTab }: ReportIss
                   "{similarIssue.description}"
                 </p>
                 <div className="text-[10px] text-gray-500 mt-2">
-                  📍 {similarIssue.address} ({similarIssue.confirmCount} confirmations)
+                  📍 {(similarIssue as any).address || [similarIssue.landmark, similarIssue.area, similarIssue.ulb, similarIssue.district].filter(Boolean).join(", ")} ({similarIssue.communitySupportCount ?? 0} confirmations)
                 </div>
               </div>
             </div>

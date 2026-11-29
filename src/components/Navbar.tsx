@@ -17,17 +17,20 @@ import {
   ShieldCheck,
   Home
 } from "lucide-react";
-import { markNotificationAsRead, markAllNotificationsAsRead } from "../services/notificationService";
-import { useLiveNotifications } from "../hooks/useLiveNotifications";
+import { markNotificationAsRead, markAllNotificationsAsRead, NotificationPayload } from "../services/notificationService";
 import { useClickOutside } from "../hooks/useClickOutside";
 import { ROLES } from "../constants/roles";
 import { authService } from "../services/authService";
 import Logo from "./Logo";
 
+type NavbarNotificationItem = Notification | NotificationPayload;
+
 interface NavbarProps {
   user: UserProfile | null;
   activeTab: string;
   setActiveTab: (tab: string) => void;
+  notifications?: NavbarNotificationItem[];
+  unreadCount?: number;
   onOpenNotification: (issueId: string) => void;
   onOpenNotificationCenter?: () => void;
 }
@@ -36,6 +39,8 @@ export default function Navbar({
   user,
   activeTab,
   setActiveTab,
+  notifications = [],
+  unreadCount,
   onOpenNotification,
   onOpenNotificationCenter
 }: NavbarProps) {
@@ -58,8 +63,8 @@ export default function Navbar({
     return () => window.removeEventListener("scroll", handleScroll);
   }, []);
 
-  const { notifications } = useLiveNotifications(user?.uid, user?.role);
-  const unreadCount = notifications.filter(n => !n.read).length;
+  const effectiveUnreadCount =
+    typeof unreadCount === "number" ? unreadCount : notifications.filter((n) => !n.read).length;
 
   const handleSignOut = async () => {
     localStorage.removeItem("nex_civic_simulated_user");
@@ -69,12 +74,17 @@ export default function Navbar({
     window.location.reload();
   };
 
-  const handleNotificationClick = async (notif: Notification) => {
+  const handleNotificationClick = async (notif: NavbarNotificationItem) => {
     setNotifDropdownOpen(false);
     if (notif.notificationId) {
       await markNotificationAsRead(notif.notificationId);
     }
-    setActiveTab("dashboard");
+    const targetIssueId = (notif as Notification).complaintUID || (notif as NotificationPayload).issueId || "";
+    if (targetIssueId) {
+      onOpenNotification(targetIssueId);
+    } else {
+      setActiveTab("dashboard");
+    }
   };
 
   const handleMarkAllRead = async () => {
@@ -188,9 +198,9 @@ export default function Navbar({
                   aria-label="Notifications"
                 >
                   <Bell className="w-5 h-5" />
-                  {unreadCount > 0 && (
+                  {effectiveUnreadCount > 0 && (
                     <span className="absolute top-1.5 right-1.5 w-4 h-4 rounded-full bg-rose-500 flex items-center justify-center text-[9px] text-white font-extrabold animate-pulse">
-                      {unreadCount}
+                      {effectiveUnreadCount}
                     </span>
                   )}
                 </button>
@@ -199,7 +209,7 @@ export default function Navbar({
                   <div className="fixed md:absolute top-16 md:top-auto right-3 md:right-0 left-3 md:left-auto mt-2 w-[calc(100vw-1.5rem)] md:w-80 glass bg-[#0b0f19]/98 rounded-3xl p-4 shadow-2xl border border-white/10 z-50 text-left animate-zoomIn max-h-[80vh] overflow-y-auto">
                     <div className="flex items-center justify-between border-b border-gray-800 pb-2 mb-3">
                       <span className="font-display font-black text-xs uppercase tracking-wider text-indigo-400">Live Alerts</span>
-                      {unreadCount > 0 && (
+                      {effectiveUnreadCount > 0 && (
                         <button
                           onClick={handleMarkAllRead}
                           className="text-[10px] text-indigo-400 hover:underline font-bold"
@@ -214,12 +224,12 @@ export default function Navbar({
                         <div className="text-center py-8 text-xs text-slate-400 flex flex-col items-center gap-1.5">
                           <CheckCircle className="w-8 h-8 text-emerald-400/50" />
                           <span className="font-bold">You're all caught up!</span>
-                          <span className="text-[10px] text-slate-400">No unread metropolitan notifications.</span>
+                          <span className="text-[10px] text-slate-400">No unread regional notifications.</span>
                         </div>
                       ) : (
                         notifications.map((notif, idx) => (
                           <div
-                            key={notif.notificationId || notif.id || `notif_${idx}`}
+                            key={notif.notificationId || (notif as Notification & { id?: string }).id || `notif_${idx}`}
                             onClick={() => handleNotificationClick(notif)}
                             className={`p-3 rounded-xl text-xs cursor-pointer border transition-all ${
                               notif.read 
@@ -230,7 +240,7 @@ export default function Navbar({
                             <div className="flex items-start gap-2">
                               <span className="mt-1.5 inline-block w-1.5 h-1.5 rounded-full bg-indigo-400 shrink-0" />
                               <div>
-                                <p className="line-clamp-3 leading-normal text-slate-200">{notif.message}</p>
+                                <p className="line-clamp-3 leading-normal text-slate-200">{(notif as Notification).message || (notif as NotificationPayload).body || notif.title}</p>
                                 <span className="text-[8px] uppercase tracking-wider text-slate-500 font-bold mt-1 block">City Coordinate Update</span>
                               </div>
                             </div>

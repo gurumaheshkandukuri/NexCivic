@@ -16,41 +16,346 @@ import {
   limit
 } from "firebase/firestore";
 import { ref, uploadBytes, uploadBytesResumable, getDownloadURL, uploadString } from "firebase/storage";
-import { db, storage, OperationType, handleFirestoreError } from "../firebase-init";
+import { db, auth, storage, OperationType, handleFirestoreError } from "../firebase-init";
 import { Issue, UserProfile, TimelineItem, Comment } from "../types";
 import { ROLES } from "../constants/roles";
 import { STATUS } from "../constants/status";
 import { createNotification, getAdvancedNotificationPayload } from "./notificationService";
 import { createActivityLog } from "./userService";
 import { issueEvents } from "./issueEvents";
+import { sanitizeString, containsDangerousPayload, validateGPS } from "../utils/validation";
+import { sanitizeImageSrc } from "../utils/sanitizer";
+import { validateImageFile, compressImageIfNeeded } from "../utils/fileValidation";
+import { getHaversineDistanceKm } from "./heatmapEngine";
+import { computeImageDHash, compareImageHashes } from "./imageSimilarityEngine";
 
 import { stateCodes, districtCodes } from "../constants/locations";
 
+export const MAX_IMAGES_PER_STAGE = 3;
+export const MAX_TOTAL_IMAGE_PAYLOAD_BYTES = 750 * 1024; // 750 KB safe headroom under 1 MiB Firestore document cap
+
+export class IssueValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "IssueValidationError";
+  }
+}
+
+function getUtf8ByteLength(val: string): number {
+  return new TextEncoder().encode(val).length;
+}
+
+function computeImagePayloadBytes(
+  imageData?: string | null,
+  inspectionImages: string[] = [],
+  resolutionImages: string[] = []
+): number {
+  let total = imageData ? getUtf8ByteLength(imageData) : 0;
+  for (const img of inspectionImages) total += getUtf8ByteLength(img);
+  for (const img of resolutionImages) total += getUtf8ByteLength(img);
+  return total;
+}
+
+function sanitizeImageArray(images: string[] | undefined, maxCount: number = MAX_IMAGES_PER_STAGE): string[] {
+  if (!images || !Array.isArray(images)) return [];
+  if (images.length > maxCount) {
+    throw new IssueValidationError(`Maximum ${maxCount} images allowed per stage.`);
+  }
+  return images.map((raw) => {
+    const safe = sanitizeImageSrc(raw);
+    if (!safe) {
+      throw new IssueValidationError("Invalid or unsafe image format detected.");
+    }
+    return safe;
+  });
+}
+
+function sanitizeBoundedText(
+  value: string | undefined,
+  fieldLabel: string,
+  minLen: number,
+  maxLen: number
+): string {
+  const clean = sanitizeString(value || "");
+  if (minLen > 0 && clean.length < minLen) {
+    throw new IssueValidationError(`${fieldLabel} must be at least ${minLen} characters.`);
+  }
+  if (clean.length > maxLen) {
+    throw new IssueValidationError(`${fieldLabel} cannot exceed ${maxLen} characters.`);
+  }
+  if (clean && containsDangerousPayload(clean)) {
+    throw new IssueValidationError(`${fieldLabel} contains prohibited HTML/script payload.`);
+  }
+  return clean;
+}
+
+export interface DuplicateScanMatch {
+  primaryIssueId: string;
+  primaryIssueTitle: string;
+  duplicateIssueId: string;
+  duplicateTitle: string;
+  reason: string;
+}
+
+function tokenizeText(text: string): Set<string> {
+  const words = (text || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .split(/\s+/)
+    .filter((w) => w.length > 2);
+  return new Set(words);
+}
+
+function jaccardSimilarity(a: Set<string>, b: Set<string>): number {
+  if (a.size === 0 || b.size === 0) return 0;
+  let intersection = 0;
+  a.forEach((token) => {
+    if (b.has(token)) intersection++;
+  });
+  return intersection / (a.size + b.size - intersection);
+}
+
+async function detectDuplicatesLocally(issues: Issue[]): Promise<DuplicateScanMatch[]> {
+  const active = issues.filter((i) => !i.isDuplicate && (i.uid || i.complaintId));
+  if (active.length < 2) return [];
+
+  const getCreatedMs = (i: Issue) => {
+    if (i.createdAt?.seconds) return i.createdAt.seconds * 1000;
+    const parsed = i.createdAt ? new Date(i.createdAt).getTime() : Date.now();
+    return Number.isNaN(parsed) ? Date.now() : parsed;
+  };
+
+  const sorted = [...active].sort((a, b) => getCreatedMs(a) - getCreatedMs(b));
+  const hashCache = new Map<string, string | null>();
+  const tokenCache = new Map<string, Set<string>>();
+
+  for (const item of sorted.slice(0, 60)) {
+    const id = item.uid || item.complaintId;
+    tokenCache.set(id, tokenizeText(`${item.title || ""} ${item.description || ""} ${item.landmark || ""}`));
+    const safeSrc = sanitizeImageSrc(item.imageData || item.imageUrl);
+    if (safeSrc) {
+      hashCache.set(id, await computeImageDHash(safeSrc));
+    } else {
+      hashCache.set(id, null);
+    }
+  }
+
+  const matches: DuplicateScanMatch[] = [];
+  const pairedDuplicates = new Set<string>();
+  const subset = sorted.slice(0, 60);
+
+  for (let i = 0; i < subset.length; i++) {
+    const primary = subset[i];
+    const primaryId = primary.uid || primary.complaintId;
+    if (pairedDuplicates.has(primaryId)) continue;
+
+    for (let j = i + 1; j < subset.length; j++) {
+      const candidate = subset[j];
+      const dupId = candidate.uid || candidate.complaintId;
+      if (pairedDuplicates.has(dupId)) continue;
+
+      const sameCategory = (primary.category || "").toLowerCase() === (candidate.category || "").toLowerCase();
+      const hasCoords =
+        typeof primary.latitude === "number" &&
+        typeof primary.longitude === "number" &&
+        typeof candidate.latitude === "number" &&
+        typeof candidate.longitude === "number";
+
+      const distKm = hasCoords
+        ? getHaversineDistanceKm(primary.latitude!, primary.longitude!, candidate.latitude!, candidate.longitude!)
+        : Infinity;
+
+      const h1 = hashCache.get(primaryId);
+      const h2 = hashCache.get(dupId);
+      const hashCmp = h1 && h2 ? compareImageHashes(h1, h2) : null;
+      const textSim = jaccardSimilarity(tokenCache.get(primaryId)!, tokenCache.get(dupId)!);
+
+      const isProximityTextMatch = sameCategory && distKm <= 0.25 && textSim >= 0.3;
+      const isTightSpatialMatch = sameCategory && distKm <= 0.05;
+      const isVisualGeoMatch = Boolean(hashCmp?.isVisualMatch && distKm <= 0.5);
+
+      if (isVisualGeoMatch || isProximityTextMatch || isTightSpatialMatch) {
+        const reasons: string[] = [];
+        if (hashCmp?.isVisualMatch) reasons.push(`${hashCmp.similarityPercentage}% visual image match (dHash)`);
+        if (Number.isFinite(distKm)) reasons.push(`${Math.round(distKm * 1000)}m proximity`);
+        if (textSim >= 0.3) reasons.push(`${Math.round(textSim * 100)}% text overlap`);
+        if (sameCategory) reasons.push(`same category (${primary.category})`);
+
+        pairedDuplicates.add(dupId);
+        matches.push({
+          primaryIssueId: primaryId,
+          primaryIssueTitle: primary.title || "Primary Issue",
+          duplicateIssueId: dupId,
+          duplicateTitle: candidate.title || "Duplicate Issue",
+          reason: reasons.join(" + ")
+        });
+      }
+    }
+  }
+
+  return matches;
+}
+
+/**
+ * Attempts authenticated Gemini duplicate scan first, automatically falling back
+ * to zero-cost local dHash + Haversine + text similarity if Hosting returns HTML or API is unavailable.
+ */
+export async function scanIssueDuplicatesWithFallback(
+  issues: Issue[]
+): Promise<{ duplicates: DuplicateScanMatch[]; source: "gemini" | "local" }> {
+  if (!issues || issues.length < 2) {
+    return { duplicates: [], source: "local" };
+  }
+
+  try {
+    const idToken = auth.currentUser ? await auth.currentUser.getIdToken() : null;
+    if (idToken) {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 8000);
+      try {
+        const res = await fetch("/api/gemini/scan-duplicates", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${idToken}`
+          },
+          body: JSON.stringify({
+            issues: issues.slice(0, 50).map((i) => ({
+              id: i.uid || i.complaintId,
+              title: i.title,
+              description: i.description,
+              category: i.category,
+              lat: i.latitude,
+              lng: i.longitude
+            }))
+          }),
+          signal: controller.signal
+        });
+        const contentType = res.headers.get("content-type") || "";
+        if (res.ok && contentType.includes("application/json")) {
+          const data = await res.json();
+          if (Array.isArray(data?.duplicates)) {
+            return { duplicates: data.duplicates, source: "gemini" };
+          }
+        }
+      } finally {
+        clearTimeout(timeout);
+      }
+    }
+  } catch {
+    // Expected on Spark Firebase Hosting (static rewrite) or offline: fall through to local engine
+  }
+
+  const localMatches = await detectDuplicatesLocally(issues);
+  return { duplicates: localMatches, source: "local" };
+}
+
+function isHQRole(role?: string | null): boolean {
+  return (
+    role === ROLES.MUNICIPALITY_HQ ||
+    role === "MunicipalityHQ" ||
+    role === "MunicipalityMgr"
+  );
+}
+
+function isInspectorRole(role?: string | null): boolean {
+  return role === ROLES.FIELD_INSPECTOR || role === "FieldInspector";
+}
+
+function assertInspectorAuthorized(user: UserProfile, issue: Issue): void {
+  if (!user || !user.uid || !isInspectorRole(user.role)) {
+    throw new Error("Unauthorized: Valid Field Inspector profile required.");
+  }
+  if (!user.assignedState || user.assignedState !== issue.state) {
+    throw new Error("Unauthorized: Issue belongs to a different state jurisdiction.");
+  }
+  if (issue.assignedInspectorUID !== user.uid && issue.district !== user.assignedDistrict) {
+    throw new Error("Unauthorized: You are not assigned to this complaint or district.");
+  }
+}
+
+async function getHqRecipientUidsForState(state?: string | null): Promise<string[]> {
+  if (!state) return [];
+  const uids = new Set<string>();
+  try {
+    const directSnap = await getDoc(doc(db, "hq_directory", state));
+    if (directSnap.exists() && directSnap.data()?.uid) {
+      uids.add(directSnap.data().uid);
+    }
+    const q = query(collection(db, "hq_directory"), where("state", "==", state));
+    const qSnap = await getDocs(q);
+    qSnap.docs.forEach((d) => {
+      const uid = d.data()?.uid;
+      if (uid) uids.add(uid);
+    });
+  } catch (err) {
+    console.warn("[issueService] HQ directory lookup warning:", err);
+  }
+  return Array.from(uids);
+}
+
 export async function createIssue(issueData: Partial<Issue>): Promise<{ id: string, complaintId: string, assignedInspectorName: string | null } | undefined> {
   const path = "issues";
+
+  // 0. Strict Input & Payload Validation (runs outside network fallback so invalid input throws cleanly)
+  const minDescLen = issueData.source === "csv_import" ? 3 : 10;
+  const cleanTitle = sanitizeBoundedText(issueData.title, "Title", 3, 120);
+  const cleanDescription = sanitizeBoundedText(issueData.description, "Description", minDescLen, 1000);
+  const cleanLandmark = sanitizeBoundedText(issueData.landmark, "Landmark", 0, 200);
+  const cleanUlb = sanitizeString(issueData.ulb || "").slice(0, 120);
+  const cleanArea = sanitizeString(issueData.area || cleanUlb || "").slice(0, 120);
+
+  if (issueData.latitude !== undefined && issueData.longitude !== undefined) {
+    if (!validateGPS(Number(issueData.latitude), Number(issueData.longitude))) {
+      throw new IssueValidationError("Invalid GPS coordinates provided.");
+    }
+  }
+
+  const rawImg = (issueData as any).imageData || (issueData as any).imageUrl || "";
+  const safeImageData = rawImg ? sanitizeImageSrc(rawImg) : null;
+  if (rawImg && !safeImageData) {
+    throw new IssueValidationError("Invalid or unsupported image data format.");
+  }
+
+  const safeInspectionImgs = sanitizeImageArray(issueData.inspectionImages);
+  const safeResolutionImgs = sanitizeImageArray(issueData.resolutionImages);
+  if (computeImagePayloadBytes(safeImageData, safeInspectionImgs, safeResolutionImgs) > MAX_TOTAL_IMAGE_PAYLOAD_BYTES) {
+    throw new IssueValidationError("Uploaded image payload exceeds 750 KB Firestore limit. Please upload smaller images.");
+  }
+
   try {
     // 1. Auto Assignment Lookup (Must happen before transaction)
-    let assignedInspectorUID = null;
-    let assignedInspectorName = null;
-    let assignedInspectorEmail = null;
+    let assignedInspectorUID: string | null = null;
+    let assignedInspectorName: string | null = null;
+    const assignedInspectorEmail: string | null = null;
 
     const stateCode = stateCodes[issueData.state || ""] || "XX";
     const districtCode = districtCodes[issueData.district || ""] || "XXX";
 
     if (issueData.state && issueData.district) {
-      const q = query(
-        collection(db, "users"),
-        where("role", "==", "FIELD_INSPECTOR"),
-        where("assignedState", "==", issueData.state),
-        where("assignedDistrict", "==", issueData.district),
-        limit(1)
-      );
-      const querySnapshot = await getDocs(q);
-      if (!querySnapshot.empty) {
-        const inspectorData = querySnapshot.docs[0].data();
-        assignedInspectorUID = inspectorData.uid;
-        assignedInspectorName = inspectorData.name;
-        assignedInspectorEmail = inspectorData.email;
+      try {
+        const dirId = `${issueData.state}_${issueData.district}`;
+        const dirSnap = await getDoc(doc(db, "inspector_directory", dirId));
+        if (dirSnap.exists()) {
+          const inspectorData = dirSnap.data();
+          assignedInspectorUID = inspectorData.uid || null;
+          assignedInspectorName = inspectorData.name || null;
+        } else {
+          const q = query(
+            collection(db, "inspector_directory"),
+            where("state", "==", issueData.state),
+            where("district", "==", issueData.district),
+            limit(1)
+          );
+          const querySnapshot = await getDocs(q);
+          if (!querySnapshot.empty) {
+            const inspectorData = querySnapshot.docs[0].data();
+            assignedInspectorUID = inspectorData.uid || null;
+            assignedInspectorName = inspectorData.name || null;
+          }
+        }
+      } catch (err) {
+        console.warn("[createIssue] Auto-assignment lookup warning:", err);
       }
     }
 
@@ -111,18 +416,18 @@ export async function createIssue(issueData: Partial<Issue>): Promise<{ id: stri
         uid: id,
         complaintId: complaintId,
         sequenceNumber: seq,
-        title: issueData.title || "Untitled Civic Issue",
-        description: issueData.description || "No description provided",
+        title: cleanTitle || "Untitled Civic Issue",
+        description: cleanDescription || "No description provided",
         category: issueData.category || "Other",
         priority: issueData.priority || "Medium",
         status: assignedInspectorUID ? STATUS.ASSIGNED : STATUS.SUBMITTED,
         state: issueData.state || "",
         district: issueData.district || "",
-        ulb: issueData.ulb || "",
-        area: issueData.area || "",
-        landmark: issueData.landmark || "",
+        ulb: cleanUlb,
+        area: cleanArea,
+        landmark: cleanLandmark,
         imageUrl: null,
-        imageData: (issueData as any).imageUrl || null,
+        imageData: safeImageData,
         latitude: issueData.latitude || 19.076,
         longitude: issueData.longitude || 72.8777,
         reportedByUID: issueData.reportedByUID || "anonymous",
@@ -137,8 +442,8 @@ export async function createIssue(issueData: Partial<Issue>): Promise<{ id: stri
         updatedAt: serverTimestamp(),
         lastUpdatedBy: issueData.reportedByUID || "anonymous",
         lastUpdatedAt: serverTimestamp(),
-        inspectionImages: issueData.inspectionImages || [],
-        resolutionImages: issueData.resolutionImages || [],
+        inspectionImages: safeInspectionImgs,
+        resolutionImages: safeResolutionImgs,
         timeline: initialTimeline,
         comments: [],
         
@@ -163,7 +468,7 @@ export async function createIssue(issueData: Partial<Issue>): Promise<{ id: stri
           type: "COMPLAINT_SUBMITTED",
           category: "WORKFLOW",
           title: "Complaint Submitted",
-          message: `Your complaint "${issueData.title || ''}" has been successfully submitted. ID: ${complaintId}`,
+          message: `Your complaint "${cleanTitle}" has been successfully submitted. ID: ${complaintId}`,
           severity: "low",
           actorUID: "system",
           complaintUID: id,
@@ -225,7 +530,7 @@ export async function createIssue(issueData: Partial<Issue>): Promise<{ id: stri
     issueEvents.emit("ISSUE_CREATED", {
       issueId: id,
       complaintId: complaintId,
-      title: issueData.title || "Untitled Civic Issue",
+      title: cleanTitle || "Untitled Civic Issue",
       category: issueData.category || "Other",
       district: issueData.district || "",
       state: issueData.state || "",
@@ -238,8 +543,11 @@ export async function createIssue(issueData: Partial<Issue>): Promise<{ id: stri
     // We return an object containing id, complaintId, and assignedInspectorName
     return { id, complaintId, assignedInspectorName };
   } catch (error) {
+    if (error instanceof IssueValidationError) {
+      throw error;
+    }
     handleFirestoreError(error, OperationType.WRITE, path);
-    return undefined;
+    throw error;
   }
 }
 
@@ -250,23 +558,33 @@ export async function addCommentToIssue(issueId: string, comment: { userId: stri
     if (!snap.exists()) throw new Error("Issue not found");
     const issue = snap.data() as Issue;
 
-    if (comment.role === ROLES.CITIZEN) {
+    if (comment.role === ROLES.CITIZEN || comment.role === "Citizen") {
       if (issue.reportedByUID !== comment.userId) throw new Error("Unauthorized: Citizens can only comment on their own complaints.");
-    } else if (comment.role === ROLES.FIELD_INSPECTOR) {
-      if (issue.assignedInspectorUID !== comment.userId) throw new Error("Unauthorized: You are not assigned to this complaint.");
-    } else if (comment.role === ROLES.MUNICIPALITY_HQ) {
+    } else if (isInspectorRole(comment.role)) {
       const userSnap = await getDoc(doc(db, "users", comment.userId));
-      if (userSnap.exists()) {
-        const uData = userSnap.data() as UserProfile;
-        if (uData.assignedState !== issue.state) throw new Error("Unauthorized: This complaint is outside your assigned state.");
+      const uData = userSnap.exists() ? (userSnap.data() as UserProfile) : null;
+      if (!uData || !uData.assignedState || uData.assignedState !== issue.state ||
+          (issue.assignedInspectorUID !== comment.userId && issue.district !== uData.assignedDistrict)) {
+        throw new Error("Unauthorized: You are not assigned to this complaint or district.");
       }
+    } else if (isHQRole(comment.role)) {
+      const userSnap = await getDoc(doc(db, "users", comment.userId));
+      const uData = userSnap.exists() ? (userSnap.data() as UserProfile) : null;
+      if (!uData || !uData.assignedState || uData.assignedState !== issue.state) {
+        throw new Error("Unauthorized: This complaint is outside your assigned state.");
+      }
+    } else {
+      throw new Error("Unauthorized: Invalid role for commenting.");
     }
+
+    const cleanCommentText = sanitizeBoundedText(comment.text, "Comment", 1, 1000);
+    const cleanCommentAuthor = sanitizeString(comment.name || "User").slice(0, 80);
 
     const commentPayload: Comment = {
       userUID: comment.userId,
-      userName: comment.name,
+      userName: cleanCommentAuthor,
       role: comment.role,
-      message: comment.text,
+      message: cleanCommentText,
       createdAt: new Date().toISOString()
     };
     
@@ -327,132 +645,113 @@ export async function addCommentToIssue(issueId: string, comment: { userId: stri
 
 export async function confirmIssue(issueId: string, userId: string, userName: string): Promise<void> {
   const path = `issues/${issueId}`;
+  if (!issueId || !userId) {
+    throw new Error("Invalid complaint or user identifier.");
+  }
   try {
-    const userSnap = await getDoc(doc(db, "users", userId));
-    if (!userSnap.exists()) throw new Error("User not found");
-    const uData = userSnap.data() as UserProfile;
-    if (uData.role !== ROLES.CITIZEN) throw new Error("Unauthorized: Only Citizens can confirm complaints.");
+    const supportDocId = `${issueId}_${userId}`;
+    const userRef = doc(db, "users", userId);
+    const supportRef = doc(db, "issue_supports", supportDocId);
+    const issueRef = doc(db, "issues", issueId);
 
-    const snap = await getDoc(doc(db, "issues", issueId));
-    if (!snap.exists()) return;
-    const issue = snap.data() as Issue;
-
-    // Simulate confirmation via communitySupportCount
-    const newSupportCount = (issue.communitySupportCount || 0) + 1;
-    
-    const batch = writeBatch(db);
-
-    // Add to issue_supports collection instead of embedding
-    batch.set(doc(collection(db, "issue_supports")), {
-      issueId,
-      userUID: userId,
-      supportedAt: serverTimestamp()
-    });
-
-    const priorityWeight = { Critical: 40, High: 30, Medium: 20, Low: 10 };
-    const pWeight = priorityWeight[issue.priority as keyof typeof priorityWeight] || 20;
-    const hotScore = newSupportCount * 10 + pWeight;
-
-    let updatedPriority = issue.priority;
-    if (newSupportCount >= 10) {
-      updatedPriority = "Critical";
-    } else if (newSupportCount >= 5 && (issue.priority === "Low" || issue.priority === "Medium")) {
-      updatedPriority = "High";
-    }
-
-    batch.update(doc(db, "issues", issueId), {
-      communitySupportCount: newSupportCount,
-      priority: updatedPriority,
-      hotScore,
-      updatedAt: serverTimestamp(),
-      lastUpdatedBy: userId,
-      lastUpdatedAt: serverTimestamp()
-    });
-
-    if (uData) {
-      const currentPoints = uData.xp || 0;
-      const newPoints = currentPoints + 5;
-      
-      const newBadges = [...(uData.badges || [])];
-      let earnedBadge = null;
-      if (newPoints >= 100 && !newBadges.includes("Rising Star")) {
-        newBadges.push("Rising Star");
-        earnedBadge = "Rising Star";
-      }
-      if (newPoints >= 500 && !newBadges.includes("Power User")) {
-        newBadges.push("Power User");
-        earnedBadge = "Power User";
-      }
-      if (newPoints >= 1000 && !newBadges.includes("Champion")) {
-        newBadges.push("Champion");
-        earnedBadge = "Champion";
+    await runTransaction(db, async (transaction) => {
+      const userSnap = await transaction.get(userRef);
+      if (!userSnap.exists()) throw new Error("User not found");
+      const uData = userSnap.data() as UserProfile;
+      if (uData.role !== ROLES.CITIZEN && (uData.role as string) !== "Citizen") {
+        throw new Error("Unauthorized: Only Citizens can confirm complaints.");
       }
 
-      batch.update(doc(db, "users", userId), {
-        xp: newPoints,
-        badges: newBadges
+      const supportSnap = await transaction.get(supportRef);
+      if (supportSnap.exists()) {
+        throw new Error("You have already confirmed this issue.");
+      }
+
+      const issueSnap = await transaction.get(issueRef);
+      if (!issueSnap.exists()) {
+        throw new Error("Issue not found");
+      }
+      const issue = issueSnap.data() as Issue;
+      if (issue.isPublic === false) {
+        throw new Error("Unauthorized: Only public issues can be confirmed.");
+      }
+      const currentSupportCount = typeof issue.communitySupportCount === "number" ? issue.communitySupportCount : 0;
+      const newSupportCount = currentSupportCount + 1;
+
+      const priorityWeight = { Critical: 40, High: 30, Medium: 20, Low: 10 };
+      const pWeight = priorityWeight[issue.priority as keyof typeof priorityWeight] || 20;
+      const hotScore = newSupportCount * 10 + pWeight;
+
+      let updatedPriority = issue.priority;
+      if (newSupportCount >= 10) {
+        updatedPriority = "Critical";
+      } else if (newSupportCount >= 5 && (issue.priority === "Low" || issue.priority === "Medium")) {
+        updatedPriority = "High";
+      }
+
+      transaction.set(supportRef, {
+        issueId,
+        userId,
+        userUID: userId,
+        userName: userName || uData.name || "Citizen",
+        supportedAt: serverTimestamp()
       });
 
-      if (earnedBadge) {
-        batch.set(doc(collection(db, "notifications")), getAdvancedNotificationPayload({
-          targetUID: userId,
-          type: "BADGE_EARNED",
-          category: "ACHIEVEMENT",
-          title: `You earned the '${earnedBadge}' badge! 🎖`,
-          message: `Congratulations! Your civic engagement has earned you a new badge.`,
-          severity: "low"
-        }));
-      }
-    }
-
-    batch.set(doc(collection(db, "notifications")), getAdvancedNotificationPayload({
-      targetUID: userId,
-      type: "POINTS_AWARDED",
-      category: "ACHIEVEMENT",
-      title: "XP Awarded",
-      message: "You earned +5 xp for supporting an issue!",
-      severity: "low"
-    }));
-
-    await batch.commit();
+      transaction.update(issueRef, {
+        communitySupportCount: newSupportCount,
+        priority: updatedPriority,
+        hotScore,
+        updatedAt: serverTimestamp(),
+        lastUpdatedBy: userId,
+        lastUpdatedAt: serverTimestamp()
+      });
+    });
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
+    throw error;
   }
 }
 
 export async function updateIssueStatus(
   issueId: string, 
   status: string, 
-  details?: { 
+  details: { 
     beforePhotoUrl?: string; 
     afterPhotoUrl?: string; 
     comments?: string;
     assignedDept?: string;
     assignedOfficer?: string;
+    assignedOfficerUID?: string;
     updatedByUID?: string;
     updatedByName?: string;
     updatedByRole?: string;
-  },
-  user?: UserProfile
+  } | undefined,
+  user: UserProfile
 ): Promise<void> {
   const path = `issues/${issueId}`;
   try {
+    if (!user || !user.uid || !user.role) {
+      throw new Error("Unauthorized: Authenticated Municipality HQ user profile is required.");
+    }
+    const isHQ =
+      user.role === ROLES.MUNICIPALITY_HQ ||
+      (user.role as string) === "MunicipalityHQ" ||
+      (user.role as string) === "MunicipalityMgr";
+    if (!isHQ) {
+      throw new Error("Unauthorized: Only Municipality HQ can use the generic update functionality.");
+    }
+
     const snap = await getDoc(doc(db, "issues", issueId));
     if (!snap.exists()) return;
     const issue = snap.data() as Issue;
 
-    // Authorization validation for HQ
-    if (user && user.role === ROLES.MUNICIPALITY_HQ) {
-      if (user.assignedState !== issue.state) {
-        throw new Error("Unauthorized: This complaint is outside your assigned state.");
-      }
-    } else if (user && user.role !== ROLES.MUNICIPALITY_HQ) {
-      throw new Error("Unauthorized: Only Municipality HQ can use the generic update functionality.");
+    if (!user.assignedState || user.assignedState !== issue.state) {
+      throw new Error("Unauthorized: This complaint is outside your assigned state.");
     }
 
-    const timelineItem: TimelineItem = { id: `${Date.now()}_${Math.random()}`, status: status as any, updatedByUID: details?.updatedByUID || "system",
-      updatedByName: details?.updatedByName || "System",
-      updatedByRole: details?.updatedByRole || "System",
+    const timelineItem: TimelineItem = { id: `${Date.now()}_${Math.random()}`, status: status as any, updatedByUID: user.uid,
+      updatedByName: user.name || details?.updatedByName || "HQ Official",
+      updatedByRole: user.role,
       remarks: details?.comments || `Status updated to ${status}`,
       timestamp: new Date().toISOString()
     };
@@ -461,9 +760,16 @@ export async function updateIssueStatus(
       status,
       timeline: arrayUnion(timelineItem),
       updatedAt: serverTimestamp(),
-      lastUpdatedBy: details?.updatedByUID || "system",
+      lastUpdatedBy: user.uid,
       lastUpdatedAt: serverTimestamp()
     };
+
+    if (details?.assignedOfficer) {
+      updates.assignedInspectorName = details.assignedOfficer;
+    }
+    if (details?.assignedOfficerUID) {
+      updates.assignedInspectorUID = details.assignedOfficerUID;
+    }
 
     if (status === STATUS.RESOLVED && details?.afterPhotoUrl) {
       updates.resolutionImages = arrayUnion(details.afterPhotoUrl);
@@ -471,9 +777,9 @@ export async function updateIssueStatus(
     
     if (details?.comments) {
       const commentPayload: Comment = {
-        userUID: details?.updatedByUID || "system",
-        userName: details?.updatedByName || "Administrative Officer",
-        role: details?.updatedByRole || "System",
+        userUID: user.uid,
+        userName: user.name || details?.updatedByName || "Administrative Officer",
+        role: user.role,
         message: `Inspection/Resolution Note: ${details.comments}`,
         createdAt: new Date().toISOString()
       };
@@ -494,39 +800,21 @@ export async function updateIssueStatus(
       }
 
       if (status === STATUS.RESOLVED) {
-        const reporterDocRef = doc(db, "users", reporterId);
-        const reporterSnap = await getDoc(reporterDocRef);
-        if (reporterSnap.exists()) {
-          const repData = reporterSnap.data() as UserProfile;
-          const currentPoints = repData.xp || 0;
-          batch.update(reporterDocRef, {
-            xp: currentPoints + 50
-          });
-          batch.set(doc(collection(db, "notifications")), getAdvancedNotificationPayload({
-            targetUID: reporterId,
-            type: "POINTS_AWARDED",
-            category: "ACHIEVEMENT",
-            title: "XP Awarded",
-            message: "You earned +50 xp for successful issue resolution!",
-            severity: "low"
-          }));
-
-          // Specifically notify citizen of HQ Approval
-          batch.set(doc(collection(db, "notifications")), getAdvancedNotificationPayload({
-            targetUID: reporterId,
-            type: "HQ_APPROVED",
-            category: "WORKFLOW",
-            title: "Resolution Approved by HQ",
-            message: `Municipality HQ has reviewed and approved the resolution for your issue "${issue.title}".`,
-            severity: "medium",
-            actorUID: details?.updatedByUID || "system",
-            complaintUID: issueId,
-            complaintId: issue.complaintId,
-            state: issue.state,
-            district: issue.district,
-            actionRoute: `/dashboard/issue/${issueId}`
-          }));
-        }
+        // Specifically notify citizen of HQ Approval (XP changes require trusted server/Admin SDK)
+        batch.set(doc(collection(db, "notifications")), getAdvancedNotificationPayload({
+          targetUID: reporterId,
+          type: "HQ_APPROVED",
+          category: "WORKFLOW",
+          title: "Resolution Approved by HQ",
+          message: `Municipality HQ has reviewed and approved the resolution for your issue "${issue.title}".`,
+          severity: "medium",
+          actorUID: user.uid,
+          complaintUID: issueId,
+          complaintId: issue.complaintId,
+          state: issue.state,
+          district: issue.district,
+          actionRoute: `/dashboard/issue/${issueId}`
+        }));
       }
       
       const typeMap: Record<string, string> = {
@@ -541,7 +829,7 @@ export async function updateIssueStatus(
         title: "Status Update",
         message,
         severity: "medium",
-        actorUID: details?.updatedByUID || "system",
+        actorUID: user.uid,
         complaintUID: issueId,
         complaintId: issue.complaintId,
         state: issue.state,
@@ -558,7 +846,7 @@ export async function updateIssueStatus(
         title: "HQ Approved Resolution",
         message: `Municipality HQ has approved your resolution for complaint ID: ${issue.complaintId}.`,
         severity: "low",
-        actorUID: details?.updatedByUID || "system",
+        actorUID: user.uid,
         complaintUID: issueId,
         complaintId: issue.complaintId,
         state: issue.state,
@@ -570,6 +858,7 @@ export async function updateIssueStatus(
     await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
+    throw error;
   }
 }
 
@@ -585,10 +874,10 @@ export async function rejectResolutionHQ(
     if (!snap.exists()) return;
     const issue = snap.data() as Issue;
 
-    if (user.role !== ROLES.MUNICIPALITY_HQ) {
+    if (!user || !user.uid || !isHQRole(user.role)) {
       throw new Error("Unauthorized: Only HQ can reject resolutions.");
     }
-    if (user.assignedState !== issue.state) {
+    if (!user.assignedState || user.assignedState !== issue.state) {
       throw new Error("Unauthorized: Outside assigned state.");
     }
 
@@ -649,7 +938,7 @@ export async function rejectResolutionHQ(
     }
 
     await batch.commit();
-    createActivityLog(user.uid, `Rejected resolution for issue ${issueId}`, user.role);
+    await createActivityLog("reject_resolution_hq", { issueId, remarks }, user.uid);
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
     throw error;
@@ -660,15 +949,20 @@ export async function rejectResolutionHQ(
 // SPRINT 4B - FIELD INSPECTOR WORKFLOW (STRICT FSM)
 // -----------------------------------------------------
 
-export function uploadInspectionImage(
+export async function uploadInspectionImage(
   file: File, 
   complaintId: string, 
   type: 'before' | 'after',
   onProgress?: (progress: number) => void
 ): Promise<string> {
-  return new Promise((resolve, reject) => {
+  const validation = await validateImageFile(file);
+  if (!validation.isValid) {
+    throw new IssueValidationError(validation.error || "Invalid inspection image file.");
+  }
 
-    
+  const preparedFile = await compressImageIfNeeded(file, 1280, 960, 0.75);
+
+  return new Promise((resolve, reject) => {
     // Simulate progress
     if (onProgress) onProgress(50);
 
@@ -681,7 +975,7 @@ export function uploadInspectionImage(
           let width = img.width;
           let height = img.height;
           
-          // Max dimension 800px to ensure base64 string is < 200kb
+          // Max dimension 800px to ensure base64 string stays well under Firestore limits
           const MAX_DIMENSION = 800;
           if (width > height && width > MAX_DIMENSION) {
             height *= MAX_DIMENSION / width;
@@ -694,15 +988,17 @@ export function uploadInspectionImage(
           canvas.width = width;
           canvas.height = height;
           const ctx = canvas.getContext("2d");
-          if (ctx) {
-            ctx.drawImage(img, 0, 0, width, height);
-            const compressedBase64 = canvas.toDataURL("image/jpeg", 0.6); // 60% quality jpeg
-            if (onProgress) onProgress(100);
-            resolve(compressedBase64);
-          } else {
-             if (onProgress) onProgress(100);
-             resolve(reader.result as string);
+          if (!ctx) {
+            reject(new Error("Canvas rendering context unavailable for image compression."));
+            return;
           }
+          ctx.drawImage(img, 0, 0, width, height);
+          let compressedBase64 = canvas.toDataURL("image/jpeg", 0.6); // 60% quality jpeg
+          if (getUtf8ByteLength(compressedBase64) > 180 * 1024) {
+            compressedBase64 = canvas.toDataURL("image/jpeg", 0.45);
+          }
+          if (onProgress) onProgress(100);
+          resolve(compressedBase64);
         };
         img.onerror = (err) => {
           console.error("Image loading error for compression:", err);
@@ -714,7 +1010,7 @@ export function uploadInspectionImage(
         console.error("FileReader Error:", error);
         reject(error);
     };
-    reader.readAsDataURL(file);
+    reader.readAsDataURL(preparedFile);
 
     /* TEMPORARILY DISABLED FIREBASE STORAGE
     try {
@@ -753,7 +1049,7 @@ export async function acceptCase(issueId: string, user: UserProfile): Promise<vo
     if (!snap.exists()) throw new Error("Issue not found");
     const data = snap.data() as Issue;
 
-    if (data.assignedInspectorUID !== user.uid) throw new Error("Unauthorized: You are not assigned to this complaint.");
+    assertInspectorAuthorized(user, data);
     if (data.status !== STATUS.ASSIGNED) throw new Error("Invalid transition: Issue is not in ASSIGNED state.");
 
     const timelineItem: TimelineItem = {
@@ -804,7 +1100,7 @@ export async function startInspection(issueId: string, user: UserProfile, compla
     if (!snap.exists()) throw new Error("Issue not found");
     const data = snap.data() as Issue;
 
-    if (data.assignedInspectorUID !== user.uid) throw new Error("Unauthorized: You are not assigned to this complaint.");
+    assertInspectorAuthorized(user, data);
     if (data.status !== STATUS.ACCEPTED) throw new Error("Invalid transition: Issue is not ACCEPTED.");
 
     const timelineItem: TimelineItem = {
@@ -850,6 +1146,7 @@ export async function startInspection(issueId: string, user: UserProfile, compla
       issueId,
       complaintId,
       title: data.title || "Civic Issue",
+      state: data.state || "",
       reportedByUID: citizenUid,
       assignedInspectorUID: user.uid,
       assignedInspectorName: user.name
@@ -882,8 +1179,20 @@ export async function completeInspection(
     if (!snap.exists()) throw new Error("Issue not found");
     const data = snap.data() as Issue;
 
-    if (data.assignedInspectorUID !== user.uid) throw new Error("Unauthorized: You are not assigned to this complaint.");
+    assertInspectorAuthorized(user, data);
     if (data.status !== STATUS.INSPECTION_STARTED) throw new Error("Invalid transition: Inspection was not started.");
+
+    const safeBeforeImages = sanitizeImageArray(beforeImages, MAX_IMAGES_PER_STAGE);
+    const safeAfterImages = sanitizeImageArray(afterImages, MAX_IMAGES_PER_STAGE);
+    if (computeImagePayloadBytes(data.imageData, safeBeforeImages, safeAfterImages) > MAX_TOTAL_IMAGE_PAYLOAD_BYTES) {
+      throw new IssueValidationError("Combined complaint and inspection images exceed the maximum document size limit.");
+    }
+
+    const cleanRemarks = sanitizeBoundedText(notesPayload.remarks || "", "Inspection remarks", 0, 1000);
+    const cleanWorkCompleted = sanitizeBoundedText(notesPayload.workCompleted || "", "Work completed", 0, 1000);
+    const cleanMaterialsUsed = sanitizeBoundedText(notesPayload.materialsUsed || "", "Materials used", 0, 1000);
+    const cleanEstimatedCost = sanitizeBoundedText(notesPayload.estimatedCost || "", "Estimated cost", 0, 200);
+    const cleanTimeSpent = sanitizeBoundedText(notesPayload.timeSpent || "", "Time spent", 0, 200);
 
     const timelineItem: TimelineItem = {
       id: crypto.randomUUID(),
@@ -892,7 +1201,7 @@ export async function completeInspection(
       updatedByUID: user.uid,
       updatedByName: user.name,
       updatedByRole: user.role,
-      remarks: `Inspection Completed. Remarks: ${notesPayload.remarks || 'None'}. Images uploaded: ${beforeImages.length} before, ${afterImages.length} after.`
+      remarks: `Inspection Completed. Remarks: ${cleanRemarks || 'None'}. Images uploaded: ${safeBeforeImages.length} before, ${safeAfterImages.length} after.`
     };
 
     const batch = writeBatch(db);
@@ -900,13 +1209,13 @@ export async function completeInspection(
     batch.update(docRef, {
       status: STATUS.INSPECTION_COMPLETED,
       inspectionCompletedAt: serverTimestamp(),
-      inspectionImages: beforeImages,
-      resolutionImages: afterImages,
-      workCompleted: notesPayload.workCompleted || null,
-      materialsUsed: notesPayload.materialsUsed || null,
-      estimatedCost: notesPayload.estimatedCost || null,
-      timeSpent: notesPayload.timeSpent || null,
-      inspectionRemarks: notesPayload.remarks || null,
+      inspectionImages: safeBeforeImages,
+      resolutionImages: safeAfterImages,
+      workCompleted: cleanWorkCompleted || null,
+      materialsUsed: cleanMaterialsUsed || null,
+      estimatedCost: cleanEstimatedCost || null,
+      timeSpent: cleanTimeSpent || null,
+      inspectionRemarks: cleanRemarks || null,
       lastUpdatedBy: user.uid,
       lastUpdatedAt: serverTimestamp(),
       timeline: arrayUnion(timelineItem)
@@ -929,17 +1238,12 @@ export async function completeInspection(
       }));
     }
     
-    // Notify HQ
+    // Notify HQ via non-PII directory lookup
     if (data.state) {
-      const hqQuery = query(
-        collection(db, "users"), 
-        where("role", "==", ROLES.MUNICIPALITY_HQ),
-        where("assignedState", "==", data.state)
-      );
-      const hqSnap = await getDocs(hqQuery);
-      hqSnap.docs.forEach(docSnap => {
+      const hqUids = await getHqRecipientUidsForState(data.state);
+      hqUids.forEach((hqUid) => {
         batch.set(doc(collection(db, "notifications")), getAdvancedNotificationPayload({
-          targetUID: docSnap.id,
+          targetUID: hqUid,
           type: "NOTES_SUBMITTED", // As requested: NOTES_SUBMITTED
           category: "WORKFLOW",
           title: "Inspection Completed & Notes Submitted",
@@ -962,6 +1266,7 @@ export async function completeInspection(
       issueId,
       complaintId,
       title: data.title || "Civic Issue",
+      state: data.state || "",
       assignedInspectorUID: user.uid,
       assignedInspectorName: user.name
     });
@@ -984,7 +1289,7 @@ export async function submitRecommendation(
     if (!snap.exists()) throw new Error("Issue not found");
     const data = snap.data() as Issue;
 
-    if (data.assignedInspectorUID !== user.uid) throw new Error("Unauthorized: You are not assigned to this complaint.");
+    assertInspectorAuthorized(user, data);
     if (data.status !== STATUS.INSPECTION_COMPLETED) throw new Error("Invalid transition: Inspection must be completed first.");
 
     const timelineItem: TimelineItem = {
@@ -1009,17 +1314,12 @@ export async function submitRecommendation(
       timeline: arrayUnion(timelineItem)
     });
 
-    // Notify HQ
+    // Notify HQ via non-PII directory lookup
     if (data.state) {
-      const hqQuery = query(
-        collection(db, "users"), 
-        where("role", "==", ROLES.MUNICIPALITY_HQ),
-        where("assignedState", "==", data.state)
-      );
-      const hqSnap = await getDocs(hqQuery);
-      hqSnap.docs.forEach(docSnap => {
+      const hqUids = await getHqRecipientUidsForState(data.state);
+      hqUids.forEach((hqUid) => {
         batch.set(doc(collection(db, "notifications")), getAdvancedNotificationPayload({
-          targetUID: docSnap.id,
+          targetUID: hqUid,
           type: "HQ_REVIEW_STARTED",
           category: "WORKFLOW",
           title: "Recommendation Submitted",
@@ -1036,7 +1336,7 @@ export async function submitRecommendation(
     }
 
     await batch.commit();
-    createActivityLog(user.uid, `Submitted recommendation ${recommendation} for issue ${issueId}`, user.role);
+    await createActivityLog("submit_recommendation", { issueId, recommendation }, user.uid);
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
     throw error;
@@ -1072,6 +1372,7 @@ export function subscribeToIssues(
     role?: string;
     state?: string;
     district?: string;
+    maxResults?: number;
     filters?: { category?: string; priority?: string; status?: string; };
   }, 
   callback: (issues: Issue[], metadata: { hasPendingWrites: boolean; fromCache: boolean }) => void
@@ -1099,6 +1400,12 @@ export function subscribeToIssues(
       if (options.filters.priority && options.filters.priority !== "All") conditions.push(where("priority", "==", options.filters.priority));
       if (options.filters.status && options.filters.status !== "All") conditions.push(where("status", "==", options.filters.status));
     }
+
+    const boundedLimit =
+      typeof options.maxResults === "number" && Number.isFinite(options.maxResults) && options.maxResults > 0
+        ? Math.min(Math.floor(options.maxResults), 500)
+        : 100;
+    conditions.push(limit(boundedLimit));
 
     const q = query(collection(db, "issues"), ...conditions);
     
@@ -1155,34 +1462,62 @@ export function subscribeToIssues(
   }
 }
 
-export async function mergeIssues(primaryId: string, duplicateIds: string[], byUserId: string): Promise<void> {
+export async function mergeIssues(primaryId: string, duplicateIds: string[], user: UserProfile): Promise<void> {
   const path = `issues/${primaryId}`;
   try {
-    const batch = writeBatch(db);
+    if (!user || !user.uid || (!isHQRole(user.role) && !isInspectorRole(user.role))) {
+      throw new Error("Unauthorized: Only Field Inspectors or Municipality HQ can merge issues.");
+    }
+
+    const assertCanModifyIssue = (issue: Issue) => {
+      if (isHQRole(user.role)) {
+        if (!user.assignedState || user.assignedState !== issue.state) {
+          throw new Error("Unauthorized: Issue is outside your assigned state.");
+        }
+      } else {
+        assertInspectorAuthorized(user, issue);
+      }
+    };
+
     const primaryRef = doc(db, "issues", primaryId);
+    const primarySnap = await getDoc(primaryRef);
+    if (!primarySnap.exists()) throw new Error("Primary issue not found.");
+    assertCanModifyIssue(primarySnap.data() as Issue);
+
+    const validatedDuplicates: Array<{ id: string; ref: ReturnType<typeof doc>; issue: Issue }> = [];
+    for (const dupId of duplicateIds) {
+      const dupRef = doc(db, "issues", dupId);
+      const dupSnap = await getDoc(dupRef);
+      if (dupSnap.exists()) {
+        const dupIssue = dupSnap.data() as Issue;
+        assertCanModifyIssue(dupIssue);
+        validatedDuplicates.push({ id: dupId, ref: dupRef, issue: dupIssue });
+      }
+    }
+
+    const batch = writeBatch(db);
     batch.update(primaryRef, {
       duplicates: arrayUnion(...duplicateIds),
       updatedAt: serverTimestamp(),
-      lastUpdatedBy: byUserId,
+      lastUpdatedBy: user.uid,
       lastUpdatedAt: serverTimestamp()
     });
 
-    duplicateIds.forEach((dupId) => {
-      const dupRef = doc(db, "issues", dupId);
+    validatedDuplicates.forEach(({ ref: dupRef }) => {
       batch.update(dupRef, {
         isDuplicate: true,
         duplicateOf: primaryId,
         status: STATUS.RESOLVED,
         updatedAt: serverTimestamp(),
-        lastUpdatedBy: byUserId,
+        lastUpdatedBy: user.uid,
         lastUpdatedAt: serverTimestamp(),
         timeline: arrayUnion({
           id: crypto.randomUUID(),
           status: STATUS.RESOLVED,
           timestamp: new Date().toISOString(),
-          updatedByUID: byUserId,
-          updatedByName: "System",
-          updatedByRole: "System",
+          updatedByUID: user.uid,
+          updatedByName: user.name || "Official",
+          updatedByRole: user.role,
           remarks: `Issue closed as duplicate of ${primaryId}.`
         })
       });
@@ -1190,34 +1525,31 @@ export async function mergeIssues(primaryId: string, duplicateIds: string[], byU
 
     await batch.commit();
 
-    await createActivityLog("merge_issues", { primaryId, duplicateIds }, byUserId);
+    await createActivityLog("merge_issues", { primaryId, duplicateIds }, user.uid);
 
-    for (const dupId of duplicateIds) {
-      const snap = await getDoc(doc(db, "issues", dupId));
-      if (snap.exists()) {
-        const issue = snap.data() as Issue;
-        if (issue.reportedByUID && issue.reportedByUID !== "anonymous") {
-          const dupBatch = writeBatch(db);
-          dupBatch.set(doc(collection(db, "notifications")), getAdvancedNotificationPayload({
-            targetUID: issue.reportedByUID,
-            type: "SYSTEM", // Using string literal as a fallback for 'duplicate_merged'
-            category: "WORKFLOW",
-            title: "Issue Merged",
-            message: `Your report "${issue.title}" was identified as a duplicate of another report and has been merged for streamlined resolution tracking.`,
-            severity: "low",
-            actorUID: byUserId,
-            complaintUID: dupId,
-            complaintId: issue.complaintId,
-            state: issue.state,
-            district: issue.district,
-            actionRoute: `/dashboard/issue/${primaryId}`
-          }));
-          await dupBatch.commit();
-        }
+    for (const { id: dupId, issue } of validatedDuplicates) {
+      if (issue.reportedByUID && issue.reportedByUID !== "anonymous") {
+        const dupBatch = writeBatch(db);
+        dupBatch.set(doc(collection(db, "notifications")), getAdvancedNotificationPayload({
+          targetUID: issue.reportedByUID,
+          type: "SYSTEM",
+          category: "WORKFLOW",
+          title: "Issue Merged",
+          message: `Your report "${issue.title}" was identified as a duplicate of another report and has been merged for streamlined resolution tracking.`,
+          severity: "low",
+          actorUID: user.uid,
+          complaintUID: dupId,
+          complaintId: issue.complaintId,
+          state: issue.state,
+          district: issue.district,
+          actionRoute: `/dashboard/issue/${primaryId}`
+        }));
+        await dupBatch.commit();
       }
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
+    throw error;
   }
 }
 
@@ -1236,12 +1568,16 @@ export async function submitResolutionRating(
 
     if (data.reportedByUID !== user.uid) throw new Error("Unauthorized");
     if (data.status !== STATUS.RESOLVED) throw new Error("Invalid state for rating");
+    if (typeof rating !== "number" || !Number.isFinite(rating) || rating < 1 || rating > 5) {
+      throw new IssueValidationError("Rating must be a valid number between 1 and 5.");
+    }
+    const cleanFeedback = sanitizeBoundedText(feedback || "", "Feedback", 0, 1000);
 
     const batch = writeBatch(db);
 
     batch.update(docRef, {
       rating,
-      ratingFeedback: feedback,
+      ratingFeedback: cleanFeedback,
       updatedAt: serverTimestamp()
     });
 
@@ -1263,15 +1599,10 @@ export async function submitResolutionRating(
     }
 
     if (data.state) {
-      const hqQuery = query(
-        collection(db, "users"), 
-        where("role", "==", ROLES.MUNICIPALITY_HQ),
-        where("assignedState", "==", data.state)
-      );
-      const hqSnap = await getDocs(hqQuery);
-      hqSnap.docs.forEach(docSnap => {
+      const hqUids = await getHqRecipientUidsForState(data.state);
+      hqUids.forEach((hqUid) => {
         batch.set(doc(collection(db, "notifications")), getAdvancedNotificationPayload({
-          targetUID: docSnap.id,
+          targetUID: hqUid,
           type: "RATING_RECEIVED",
           category: "WORKFLOW",
           title: "Resolution Rated",
@@ -1294,6 +1625,7 @@ export async function submitResolutionRating(
       issueId,
       complaintId: data.complaintId,
       title: data.title || "Civic Issue",
+      state: data.state || "",
       rating,
       citizenName: user.name,
       reportedByUID: user.uid,

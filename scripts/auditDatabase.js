@@ -1,3 +1,4 @@
+import dotenv from "dotenv";
 import { initializeApp } from "firebase/app";
 import { getAuth, signInWithEmailAndPassword } from "firebase/auth";
 import { getFirestore, collection, getDocs, doc, deleteDoc, updateDoc } from "firebase/firestore";
@@ -11,12 +12,26 @@ const firebaseConfig = JSON.parse(fs.readFileSync(fixedPath, 'utf8'));
 
 const app = initializeApp(firebaseConfig);
 const db = getFirestore(app);
+dotenv.config();
+
 const auth = getAuth(app);
 
+function getAuditCredentials() {
+    const email = process.env.AUDIT_ADMIN_EMAIL;
+    const password = process.env.AUDIT_ADMIN_PASSWORD;
+    if (!email || !password) {
+        throw new Error(
+            "Missing required environment variables: AUDIT_ADMIN_EMAIL and AUDIT_ADMIN_PASSWORD must be set before running scripts/auditDatabase.js."
+        );
+    }
+    return { email, password };
+}
+
 async function auditDatabase() {
+    const { email: auditEmail, password: auditPassword } = getAuditCredentials();
     console.log("Starting Database Audit...");
     try {
-        await signInWithEmailAndPassword(auth, "aphq@nexcivic.org", "NexCivic@2026");
+        await signInWithEmailAndPassword(auth, auditEmail, auditPassword);
         console.log("Authenticated for audit.");
     } catch (e) {
         console.error("Auth failed:", e.message);

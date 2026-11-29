@@ -14,9 +14,8 @@ import {
   addDoc
 } from "firebase/firestore";
 import { db, OperationType, handleFirestoreError } from "../firebase-init";
-import { UserProfile, ActivityLog, UserRole } from "../types";
+import { UserProfile, ActivityLog } from "../types";
 import { ROLES } from "../constants/roles";
-import { locationData } from "../constants/locations";
 
 export async function getUserProfile(userId: string): Promise<UserProfile | null> {
   const path = `users/${userId}`;
@@ -29,36 +28,36 @@ export async function getUserProfile(userId: string): Promise<UserProfile | null
   }
 }
 
-export async function createUserProfile(userId: string, data: Partial<UserProfile>): Promise<void> {
-  const role: UserRole = data.role || ROLES.CITIZEN;
-  let assignedState = data.assignedState || null;
-  let assignedDistrict = data.assignedDistrict || null;
-  let assignedULBs: string[] = [];
+const ALLOWED_CITIZEN_STATES = new Set(["Andhra Pradesh", "Telangana"]);
 
-  if (role === ROLES.CITIZEN) {
-    assignedState = null;
-    assignedDistrict = null;
-    assignedULBs = [];
-  } else if (role === ROLES.MUNICIPALITY_HQ) {
-    assignedDistrict = null;
-    assignedULBs = [];
-  } else if (role === ROLES.FIELD_INSPECTOR) {
-    if (assignedState && assignedDistrict && locationData[assignedState] && locationData[assignedState][assignedDistrict]) {
-      assignedULBs = locationData[assignedState][assignedDistrict];
-    }
-  }
+export async function createUserProfile(userId: string, data: Partial<UserProfile>): Promise<void> {
+  // Always provision public self-registrations strictly as Citizen with locked privileges and validated AP/TS home jurisdiction
+  const safeState =
+    typeof data.assignedState === "string" && ALLOWED_CITIZEN_STATES.has(data.assignedState.trim())
+      ? data.assignedState.trim()
+      : null;
+  const safeDistrict =
+    typeof data.assignedDistrict === "string" && data.assignedDistrict.trim().length > 0
+      ? data.assignedDistrict.trim()
+      : null;
+  const safeULBs = Array.isArray(data.assignedULBs)
+    ? data.assignedULBs
+        .filter((u): u is string => typeof u === "string" && u.trim().length > 0)
+        .map((u) => u.trim())
+        .slice(0, 1)
+    : [];
 
   const payload: UserProfile = {
     uid: userId,
-    name: data.name || "Anonymous User",
-    email: data.email || "",
-    phone: data.phone || "",
-    role: role,
-    assignedState: assignedState,
-    assignedDistrict: assignedDistrict,
-    assignedULBs: assignedULBs,
-    xp: data.xp || 0,
-    badges: data.badges || [],
+    name: (data.name || "").trim() || "Anonymous User",
+    email: (data.email || "").trim(),
+    phone: (data.phone || "").trim(),
+    role: ROLES.CITIZEN,
+    assignedState: safeState,
+    assignedDistrict: safeDistrict,
+    assignedULBs: safeULBs,
+    xp: 0,
+    badges: [],
     createdAt: serverTimestamp(),
     lastLogin: serverTimestamp(),
     isActive: true,
@@ -70,17 +69,54 @@ export async function createUserProfile(userId: string, data: Partial<UserProfil
     await setDoc(doc(db, "users", userId), payload);
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
+    throw error;
   }
 }
 
 export async function updateUserProfile(userId: string, updates: Partial<UserProfile>): Promise<void> {
   const path = `users/${userId}`;
   try {
-    await updateDoc(doc(db, "users", userId), {
-      ...updates,
-    });
+    // Strip privileged authorization & gamification fields from client profile updates
+    const safeUpdates: Record<string, any> = {};
+    const allowedFields = ["name", "phone", "avatar", "lastLogin", "notificationPreferences"];
+    for (const key of allowedFields) {
+      if ((updates as any)[key] !== undefined) {
+        safeUpdates[key] = (updates as any)[key];
+      }
+    }
+    if (Object.keys(safeUpdates).length === 0) return;
+
+    await updateDoc(doc(db, "users", userId), safeUpdates);
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export interface InspectorDirectoryEntry {
+  id: string;
+  uid: string;
+  name: string;
+  state: string;
+  district: string;
+}
+
+/**
+ * Queries non-PII inspector routing entries from /inspector_directory, optionally filtered by state.
+ */
+export async function getInspectorDirectory(state?: string | null): Promise<InspectorDirectoryEntry[]> {
+  const path = "inspector_directory";
+  try {
+    const q = state
+      ? query(collection(db, "inspector_directory"), where("state", "==", state))
+      : query(collection(db, "inspector_directory"));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => ({
+      id: d.id,
+      ...(d.data() as Omit<InspectorDirectoryEntry, "id">),
+    }));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+    return [];
   }
 }
 

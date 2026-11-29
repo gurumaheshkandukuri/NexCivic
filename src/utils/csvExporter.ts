@@ -36,11 +36,17 @@ export function formatDateString(timestamp: any): string {
 }
 
 /**
- * Safe CSV Cell Formatting: escapes quotes, commas, and newlines
+ * Safe CSV Cell Formatting: neutralizes CSV formula injection and escapes quotes, commas, and newlines
  */
 function formatCSVCell(value: any): string {
   if (value === null || value === undefined) return "";
-  const str = String(value);
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return String(value);
+  }
+  let str = String(value);
+  if (/^[=+\-@\t\r]/.test(str.trimStart())) {
+    str = `'${str}`;
+  }
   if (str.includes(",") || str.includes('"') || str.includes("\n") || str.includes("\r")) {
     return `"${str.replace(/"/g, '""')}"`;
   }

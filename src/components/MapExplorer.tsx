@@ -59,13 +59,35 @@ export default function MapExplorer({ user }: MapExplorerProps) {
 
   const [selectedIssue, setSelectedIssue] = useState<Issue | null>(null);
 
+  const isHQ =
+    user?.role === ROLES.MUNICIPALITY_HQ ||
+    (user?.role as string) === "MunicipalityHQ" ||
+    (user?.role as string) === "MunicipalityMgr";
+  const isInspector =
+    user?.role === ROLES.FIELD_INSPECTOR ||
+    (user?.role as string) === "FieldInspector";
+
+  // Logged-out visitors and citizens query public issues; signed-in HQ scopes to assigned state
   const { issues, isSyncing, isOffline, lastSynced } = useLiveIssues({
-    scope: "all",
-    enabled: !!user
+    scope: isHQ && user?.assignedState ? "hq" : "all",
+    state: isHQ && user?.assignedState ? user.assignedState : undefined,
+    userId: user?.uid,
+    role: user?.role
   });
 
   // Filter issues
   const filteredIssues = issues.filter((issue) => {
+    // Keep authenticated official jurisdiction filters intact
+    if (isHQ && user?.assignedState && issue.state && issue.state !== user.assignedState) {
+      return false;
+    }
+    if (isInspector && user?.assignedState && issue.state && issue.state !== user.assignedState) {
+      return false;
+    }
+    if (isInspector && user?.assignedDistrict && issue.district && issue.district !== user.assignedDistrict) {
+      return false;
+    }
+
     // Legacy data protection: ignore issues without valid coordinates
     const lat = Number(issue.latitude);
     const lng = Number(issue.longitude);

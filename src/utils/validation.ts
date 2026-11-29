@@ -137,8 +137,13 @@ export function validateComplaintInput(data: {
     errors.state = "State selection is required.";
   }
 
-  if (data.landmark && containsDangerousPayload(data.landmark)) {
-    errors.landmark = "Landmark contains prohibited characters.";
+  if (data.landmark) {
+    const cleanLandmark = sanitizeString(data.landmark);
+    if (cleanLandmark.length > 200) {
+      errors.landmark = "Landmark cannot exceed 200 characters.";
+    } else if (containsDangerousPayload(cleanLandmark)) {
+      errors.landmark = "Landmark contains prohibited characters.";
+    }
   }
 
   // GPS Coordinates validation

@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo } from "react";
+import { createPortal } from "react-dom";
 import { 
   Building, 
   Sparkles, 
@@ -29,7 +30,8 @@ import {
 } from "lucide-react";
 import { Issue, UserProfile, ImportBatch } from "../types";
 import { exportHQCSV, filterIssuesByMonth, MONTH_NAMES } from "../utils/csvExporter";
-import { states, locationData } from "../constants/locations";
+import { states, locationData, resolveOfficialLocationDefaults } from "../constants/locations";
+import { getInspectorDirectory, InspectorDirectoryEntry } from "../services/userService";
 import { STATUS } from "../constants/status";
 import { PRIORITIES } from "../constants/priorities";
 import { CATEGORIES, CATEGORY_LIST } from "../constants/categories";
@@ -37,14 +39,14 @@ import {
   updateIssueStatus, 
   mergeIssues, 
   createIssue,
-  rejectResolutionHQ
+  rejectResolutionHQ,
+  scanIssueDuplicatesWithFallback
 } from "../services/issueService";
 import {
   getImportBatches,
   createImportBatch,
   deleteImportBatchCascade
 } from "../services/adminService";
-import { generateMunicipalityHQReport } from "../utils/pdfGenerator";
 import { generateHQAnalytics } from "../utils/analytics/hqAnalytics";
 import { Tooltip, ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Legend, PieChart, Pie, Cell, AreaChart, Area } from "recharts";
 import { getStatusBadgeClass } from '../constants/status';
@@ -93,13 +95,24 @@ export default function MunicipalityMgrDashboard({ user }: MunicipalityMgrDashbo
   const [selectedMonth, setSelectedMonth] = useState<number>(now.getMonth());
   const [selectedYear, setSelectedYear] = useState<number>(now.getFullYear());
   const [csvFeedback, setCsvFeedback] = useState<string>("");
+  const [inspectorDirectory, setInspectorDirectory] = useState<InspectorDirectoryEntry[]>([]);
 
   useEffect(() => {
     loadBatches();
   }, []);
 
+  useEffect(() => {
+    let isMounted = true;
+    getInspectorDirectory(user.assignedState || undefined).then((list) => {
+      if (isMounted) setInspectorDirectory(list);
+    });
+    return () => {
+      isMounted = false;
+    };
+  }, [user.assignedState]);
+
   const loadBatches = async () => {
-    const list = await getImportBatches();
+    const list = await getImportBatches(user);
     setImportBatchesList(list);
   };
 
@@ -194,7 +207,7 @@ export default function MunicipalityMgrDashboard({ user }: MunicipalityMgrDashbo
         rowCount: parsedRows.length,
         successCount: parsedRows.length,
         importedBy: user.name
-      });
+      }, user);
 
       const titleCol = columnMappings["title"];
       const descCol = columnMappings["description"];
@@ -229,9 +242,14 @@ export default function MunicipalityMgrDashboard({ user }: MunicipalityMgrDashbo
           }
         }
 
-        const address = aIdx !== -1 && row[aIdx] ? row[aIdx].trim() : "Mumbai Metropolitan Area";
-        const lat = 19.076 + (Math.random() - 0.5) * 0.08;
-        const lng = 72.8777 + (Math.random() - 0.5) * 0.08;
+        const locDefaults = resolveOfficialLocationDefaults(
+          user.assignedState,
+          user.assignedDistrict,
+          user.assignedULBs?.[0]
+        );
+        const address = aIdx !== -1 && row[aIdx] ? row[aIdx].trim() : locDefaults.defaultLandmark;
+        const lat = locDefaults.latitude + (Math.random() - 0.5) * 0.08;
+        const lng = locDefaults.longitude + (Math.random() - 0.5) * 0.08;
 
         await createIssue({
           title,
@@ -241,7 +259,7 @@ export default function MunicipalityMgrDashboard({ user }: MunicipalityMgrDashbo
           landmark: address,
           latitude: lat,
           longitude: lng,
-          state: "Maharashtra", district: "Mumbai", ulb: "BMC",
+          state: locDefaults.state, district: locDefaults.district, ulb: locDefaults.ulb,
           status: "Submitted",
           reportedByUID: user.uid,
           reportedByName: user.name,
@@ -267,17 +285,12 @@ export default function MunicipalityMgrDashboard({ user }: MunicipalityMgrDashbo
     }
   };
 
-  // Duplicate Scanner
+  // Duplicate Scanner (authenticated server API with local perceptual-hash fallback)
   const handleDuplicateScan = async () => {
     setScanningDuplicates(true);
     try {
-      const res = await fetch("/api/gemini/scan-duplicates", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ issues: issues.map(i => ({ id: i.complaintId, title: i.title, description: i.description, lat: i.latitude, lng: i.longitude })) })
-      });
-      const data = await res.json();
-      setDuplicateScanResults(data.duplicates || []);
+      const results = await scanIssueDuplicatesWithFallback(issues);
+      setDuplicateScanResults(results);
     } catch (err) {
       console.error(err);
     } finally {
@@ -290,12 +303,16 @@ export default function MunicipalityMgrDashboard({ user }: MunicipalityMgrDashbo
     if (!selectedIssue) return;
 
     const issueId = selectedIssue.uid!;
+    const matchedInspector = inspectorDirectory.find(
+      (insp) => insp.uid === assignedOfficer || insp.name === assignedOfficer
+    );
 
     await updateIssueStatus(issueId, statusInput, {
       afterPhotoUrl: afterPhoto || undefined,
       comments: notes || undefined,
       assignedDept: assignedDept || undefined,
-      assignedOfficer: assignedOfficer || undefined,
+      assignedOfficer: matchedInspector ? matchedInspector.name : (assignedOfficer || undefined),
+      assignedOfficerUID: matchedInspector?.uid,
     }, user);
 
     setHighlightedId(issueId);
@@ -335,14 +352,14 @@ export default function MunicipalityMgrDashboard({ user }: MunicipalityMgrDashbo
 
   const handleDeleteBatch = async (batchId: string, type: "issues" | "survey") => {
     if (confirm("Proceeding will delete all associated dataset rows imported in this batch. Delete anyway?")) {
-      await deleteImportBatchCascade(batchId, type);
+      await deleteImportBatchCascade(batchId, type, user);
       loadBatches();
       
     }
   };
 
   const handleMergeAction = async (primaryId: string, duplicateId: string) => {
-    await mergeIssues(primaryId, [duplicateId], user.uid);
+    await mergeIssues(primaryId, [duplicateId], user);
     
   };
 
@@ -1097,9 +1114,15 @@ export default function MunicipalityMgrDashboard({ user }: MunicipalityMgrDashbo
       )}
 
       {/* DISPATCH HQ MODAL PANEL */}
-      {selectedIssue && (
-        <div className="fixed inset-0 bg-black/80 flex items-center justify-center p-4 z-50 overflow-hidden">
-          <div className="glass max-w-xl w-full rounded-2xl border border-white/10 animate-zoomIn flex flex-col max-h-[90vh] text-left relative overflow-hidden bg-slate-950 shadow-2xl">
+      {selectedIssue && typeof document !== "undefined" && createPortal(
+        <div
+          className="fixed inset-0 z-[9999] flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm overflow-y-auto"
+          onClick={() => setSelectedIssue(null)}
+        >
+          <div
+            className="glass max-w-xl w-full my-auto rounded-2xl border border-white/10 animate-zoomIn flex flex-col max-h-[90vh] text-left relative overflow-y-auto bg-slate-950 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
             
             {/* Fixed Header */}
             <div className="p-6 pb-3 flex justify-between items-center border-b border-gray-800 shrink-0 bg-slate-950">
@@ -1252,9 +1275,21 @@ export default function MunicipalityMgrDashboard({ user }: MunicipalityMgrDashbo
                       className="p-2.5 rounded-lg bg-slate-900 border border-gray-800 text-white outline-none"
                     >
                       <option value="">-- Let Unassigned --</option>
-                      <option value="Inspector Suresh Patil">Inspector Suresh Patil (Zone A)</option>
-                      <option value="Inspector Kavita Rao">Inspector Kavita Rao (Zone B)</option>
-                      <option value="Inspector NexCivic">Inspector NexCivic (All Zones)</option>
+                      {inspectorDirectory.length > 0 ? (
+                        inspectorDirectory.map((insp) => (
+                          <option key={insp.id} value={insp.uid}>
+                            {insp.name} ({insp.district})
+                          </option>
+                        ))
+                      ) : (
+                        Object.keys(
+                          locationData[user.assignedState === "Andhra Pradesh" ? "Andhra Pradesh" : "Telangana"] || {}
+                        ).map((dist) => (
+                          <option key={dist} value={`${dist} Field Unit`}>
+                            {dist} Field Unit
+                          </option>
+                        ))
+                      )}
                     </select>
                   </div>
 
@@ -1264,7 +1299,7 @@ export default function MunicipalityMgrDashboard({ user }: MunicipalityMgrDashbo
                       type="text"
                       value={afterPhoto}
                       onChange={(e) => setAfterPhoto(e.target.value)}
-                      placeholder="e.g. https://images.unsplash.com/restored-road..."
+                      placeholder="https://..."
                       className="p-2.5 rounded-lg bg-slate-900 border border-gray-800 text-white outline-none"
                     />
                   </div>
@@ -1308,7 +1343,10 @@ export default function MunicipalityMgrDashboard({ user }: MunicipalityMgrDashbo
               {selectedIssue.status === STATUS.RESOLVED && (
                 <div className="mt-4 pt-4 border-t border-gray-800">
                   <button
-                    onClick={() => generateMunicipalityHQReport(selectedIssue, user)}
+                    onClick={async () => {
+                      const { generateMunicipalityHQReport } = await import("../utils/pdfGenerator");
+                      await generateMunicipalityHQReport(selectedIssue, user);
+                    }}
                     className="w-full py-3 bg-[var(--cyan)]/20 text-[var(--cyan)] font-bold rounded-xl text-xs hover:bg-[var(--cyan)]/30 transition-colors flex items-center justify-center gap-2 shadow-lg"
                   >
                     <Download className="w-4 h-4" /> Download Resolution Report (PDF)
@@ -1318,7 +1356,8 @@ export default function MunicipalityMgrDashboard({ user }: MunicipalityMgrDashbo
             </div>
 
           </div>
-        </div>
+        </div>,
+        document.body
       )}
 
     </div>

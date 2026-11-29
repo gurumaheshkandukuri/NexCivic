@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from "react";
+import { createPortal } from "react-dom";
 import { 
   Building, 
   Sparkles, 
@@ -21,6 +22,7 @@ import {
   Star
 } from "lucide-react";
 import { Issue, UserProfile, ImportBatch } from "../types";
+import { resolveOfficialLocationDefaults } from "../constants/locations";
 import { exportFIOCSV, filterIssuesByMonth, MONTH_NAMES } from "../utils/csvExporter";
 import { 
   updateIssueStatus, 
@@ -30,14 +32,15 @@ import {
   startInspection,
   completeInspection,
   submitRecommendation,
-  uploadInspectionImage
+  uploadInspectionImage,
+  scanIssueDuplicatesWithFallback
 } from "../services/issueService";
+import { validateImageFile, compressImageIfNeeded } from "../utils/fileValidation";
 import { 
   getImportBatches, 
   createImportBatch, 
   deleteImportBatchCascade
 } from "../services/adminService";
-import { generateCitizenResolutionReport, generateResolutionCertificate, generateMunicipalityHQReport } from "../utils/pdfGenerator";
 import { generateInspectorAnalytics } from "../utils/analytics/inspectorAnalytics";
 import { getStatusBadgeClass } from '../constants/status';
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, PieChart, Pie, Cell } from "recharts";
@@ -71,7 +74,7 @@ export default function AdminPanel({ user }: AdminPanelProps) {
   const [uploadStatusText, setUploadStatusText] = useState<string>("");
   const [recommendation, setRecommendation] = useState<"RESOLVE" | "REJECT">("RESOLVE");
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [reporterEmail, setReporterEmail] = useState<string | null>(null);
+
 
   // State handles for CSV import
   const [csvRaw, setCsvRaw] = useState("");
@@ -92,28 +95,13 @@ export default function AdminPanel({ user }: AdminPanelProps) {
   const [csvFeedback, setCsvFeedback] = useState<string>("");
 
   useEffect(() => {
-    loadBatches();
-  }, []);
-
-  useEffect(() => {
-    if (selectedIssue && selectedIssue.reportedByUID && selectedIssue.reportedByUID !== "anonymous") {
-      setReporterEmail(null);
-      import("firebase/firestore").then(({ doc, getDoc }) => {
-        import("../firebase-init").then(({ db }) => {
-          getDoc(doc(db, "users", selectedIssue.reportedByUID)).then((snap) => {
-            if (snap.exists()) {
-              setReporterEmail(snap.data().email || null);
-            }
-          }).catch(() => setReporterEmail(null));
-        });
-      });
-    } else {
-      setReporterEmail(null);
+    if (user.role === ROLES.MUNICIPALITY_HQ) {
+      loadBatches();
     }
-  }, [selectedIssue]);
+  }, [user.role]);
 
   const loadBatches = async () => {
-    const list = await getImportBatches();
+    const list = await getImportBatches(user);
     setImportBatchesList(list);
   };
 
@@ -246,11 +234,16 @@ export default function AdminPanel({ user }: AdminPanelProps) {
           }
         }
 
-        const address = aIdx !== -1 && row[aIdx] ? row[aIdx].trim() : "Mumbai Metropolitan Division";
+        const locDefaults = resolveOfficialLocationDefaults(
+          user.assignedState,
+          user.assignedDistrict,
+          user.assignedULBs?.[0]
+        );
+        const address = aIdx !== -1 && row[aIdx] ? row[aIdx].trim() : locDefaults.defaultLandmark;
 
-        // slightly disperse locations around Mumbai center
-        const lat = 19.076 + (Math.random() - 0.5) * 0.08;
-        const lng = 72.8777 + (Math.random() - 0.5) * 0.08;
+        // Slightly disperse coordinates around the official's assigned regional hub
+        const lat = locDefaults.latitude + (Math.random() - 0.5) * 0.08;
+        const lng = locDefaults.longitude + (Math.random() - 0.5) * 0.08;
 
         await createIssue({
           title,
@@ -260,9 +253,9 @@ export default function AdminPanel({ user }: AdminPanelProps) {
           landmark: address,
           latitude: lat,
           longitude: lng,
-          state: user.assignedState || "Delhi",
-          district: user.assignedDistrict || "Central",
-          ulb: user.assignedULBs?.[0] || "NDMC",
+          state: locDefaults.state,
+          district: locDefaults.district,
+          ulb: locDefaults.ulb,
           status: "Submitted",
           reportedByUID: user.uid,
           reportedByName: user.name,
@@ -289,17 +282,12 @@ export default function AdminPanel({ user }: AdminPanelProps) {
     }
   };
 
-  // call server-side duplicate scanner via Gemini
+  // Scan for duplicate issues via authenticated endpoint with local perceptual-hash fallback
   const handleDuplicateScan = async () => {
     setScanningDuplicates(true);
     try {
-      const res = await fetch("/api/gemini/scan-duplicates", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ issues: issues.map(i => ({ id: i.uid, title: i.title, description: i.description, lat: i.latitude, lng: i.longitude })) })
-      });
-      const data = await res.json();
-      setDuplicateScanResults(data.duplicates || []);
+      const results = await scanIssueDuplicatesWithFallback(issues);
+      setDuplicateScanResults(results);
     } catch (err) {
       console.error(err);
     } finally {
@@ -313,10 +301,19 @@ export default function AdminPanel({ user }: AdminPanelProps) {
 
     const issueId = selectedIssue.uid!;
 
-    await updateIssueStatus(issueId, statusInput, {
-      afterPhotoUrl: afterPhoto || undefined,
-      comments: notes || undefined
-    });
+    try {
+      await updateIssueStatus(issueId, statusInput, {
+        afterPhotoUrl: afterPhoto || undefined,
+        comments: notes || undefined,
+        updatedByUID: user.uid,
+        updatedByName: user.name,
+        updatedByRole: user.role
+      }, user);
+    } catch (err: any) {
+      alert(err?.message || "Unauthorized or failed to update status.");
+      return;
+    }
+
 
     // Smooth transition effect: highlight the row in the table
     setHighlightedId(issueId);
@@ -444,29 +441,38 @@ export default function AdminPanel({ user }: AdminPanelProps) {
     }
   };
 
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>, type: 'before' | 'after') => {
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>, type: 'before' | 'after') => {
     const files = Array.from(e.target.files || []) as File[];
-    if (files.length > 5) {
-      alert("Maximum 5 files allowed.");
+    const currentCount = type === 'before' ? beforeFiles.length : afterFiles.length;
+    if (files.length + currentCount > 3) {
+      alert("Maximum 3 files allowed per stage.");
+      e.target.value = "";
       return;
     }
-    const validFiles = files.filter(f => {
-      if (f.size > 5 * 1024 * 1024) {
-        alert(`${f.name} exceeds 5MB limit.`);
-        return false;
+
+    const validFiles: File[] = [];
+    for (const f of files) {
+      const validation = await validateImageFile(f);
+      if (!validation.isValid) {
+        alert(validation.error || `${f.name} is not a valid image.`);
+        continue;
       }
-      if (!['image/jpeg', 'image/jpg', 'image/png', 'image/webp'].includes(f.type)) {
-        alert(`${f.name} format not supported. Use JPG, PNG, or WEBP.`);
-        return false;
+      try {
+        const compressed = await compressImageIfNeeded(f);
+        validFiles.push(compressed);
+      } catch {
+        alert(`Failed to process ${f.name}. Please choose another image.`);
       }
-      return true;
-    });
-    
-    if (type === 'before') {
-      setBeforeFiles(prev => [...prev, ...validFiles].slice(0, 5));
-    } else {
-      setAfterFiles(prev => [...prev, ...validFiles].slice(0, 5));
     }
+
+    if (validFiles.length > 0) {
+      if (type === 'before') {
+        setBeforeFiles(prev => [...prev, ...validFiles].slice(0, 3));
+      } else {
+        setAfterFiles(prev => [...prev, ...validFiles].slice(0, 3));
+      }
+    }
+    e.target.value = "";
   };
 
   const removeFile = (index: number, type: 'before' | 'after') => {
@@ -479,14 +485,14 @@ export default function AdminPanel({ user }: AdminPanelProps) {
 
   const handleDeleteBatch = async (batchId: string, type: "issues" | "survey") => {
     if (confirm("WARNING: Proceeding will trace and delete all associated dataset rows imported in this batch. Delete anyway?")) {
-      await deleteImportBatchCascade(batchId, type);
+      await deleteImportBatchCascade(batchId, type, user);
       loadBatches();
     }
   };
 
   // Execute manual merge
   const handleMergeAction = async (primaryId: string, duplicateId: string) => {
-    await mergeIssues(primaryId, [duplicateId], user.uid);
+    await mergeIssues(primaryId, [duplicateId], user);
   };
 
   return (
@@ -936,7 +942,7 @@ export default function AdminPanel({ user }: AdminPanelProps) {
                       onChange={(e) => setColumnMappings({ ...columnMappings, address: e.target.value })}
                       className="p-2.5 rounded-lg bg-[var(--bg-void)] border border-gray-700 text-xs text-[var(--text-1)]"
                     >
-                      <option value="">-- Select Column (or default Mumbai) --</option>
+                      <option value="">-- Select Column (or regional default) --</option>
                       {parsedHeaders.map(h => <option key={h} value={h}>{h}</option>)}
                     </select>
                   </div>
@@ -1044,9 +1050,15 @@ export default function AdminPanel({ user }: AdminPanelProps) {
       )}
 
       {/* INSPECT ACTION STATUS DIALOG */}
-      {selectedIssue && (
-        <div className="fixed inset-0 bg-black/80 flex items-center justify-center p-4 z-[100] overflow-hidden">
-          <div className="glass max-w-4xl w-full rounded-3xl p-6 md:p-8 border border-slate-200/50 dark:border-white/10 flex flex-col gap-5 text-left relative max-h-[90vh] overflow-hidden shadow-2xl">
+      {selectedIssue && typeof document !== "undefined" && createPortal(
+        <div
+          className="fixed inset-0 z-[9999] flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm overflow-y-auto"
+          onClick={() => setSelectedIssue(null)}
+        >
+          <div
+            className="glass max-w-4xl w-full my-auto rounded-3xl p-6 md:p-8 border border-slate-200/50 dark:border-white/10 flex flex-col gap-5 text-left relative max-h-[90vh] overflow-y-auto shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
             
             {/* Fixed Header */}
             <div className="flex items-start justify-between gap-4 shrink-0 pb-3 border-b border-gray-700/30">
@@ -1121,14 +1133,6 @@ export default function AdminPanel({ user }: AdminPanelProps) {
                         <span className="text-gray-500 text-[10px] block font-sans">NAME</span>
                         <strong className="text-[var(--text-1)]">{selectedIssue.reportedByName || "Anonymous Resident"}</strong>
                       </div>
-                      {reporterEmail && (
-                        <div className="mt-1">
-                          <span className="text-gray-500 text-[10px] block font-sans">EMAIL</span>
-                          <strong className="text-[var(--text-2)] break-all">
-                            {reporterEmail}
-                          </strong>
-                        </div>
-                      )}
                     </div>
                   </div>
 
@@ -1317,7 +1321,7 @@ export default function AdminPanel({ user }: AdminPanelProps) {
                   {selectedIssue.status === STATUS.INSPECTION_STARTED && (
                     <div className="flex flex-col gap-4">
                       <div className="flex flex-col gap-1.5 text-left">
-                        <label className="text-[10px] uppercase font-bold text-gray-400 font-mono tracking-wider">Before Images (Max 5, 5MB each)</label>
+                        <label className="text-[10px] uppercase font-bold text-gray-400 font-mono tracking-wider">Before Images (Max 3, 5MB each)</label>
                         <input
                           type="file"
                           multiple
@@ -1339,7 +1343,7 @@ export default function AdminPanel({ user }: AdminPanelProps) {
                       </div>
 
                       <div className="flex flex-col gap-1.5 text-left">
-                        <label className="text-[10px] uppercase font-bold text-gray-400 font-mono tracking-wider">After Images (Max 5, 5MB each)</label>
+                        <label className="text-[10px] uppercase font-bold text-gray-400 font-mono tracking-wider">After Images (Max 3, 5MB each)</label>
                         <input
                           type="file"
                           multiple
@@ -1478,13 +1482,18 @@ export default function AdminPanel({ user }: AdminPanelProps) {
                       </div>
                       {selectedIssue.status === STATUS.RESOLVED && (
                         <button
-                          onClick={() => {
+                          onClick={async () => {
+                            const {
+                              generateCitizenResolutionReport,
+                              generateResolutionCertificate,
+                              generateMunicipalityHQReport
+                            } = await import("../utils/pdfGenerator");
                             if (user?.role === ROLES.MUNICIPALITY_HQ) {
-                              generateMunicipalityHQReport(selectedIssue, user);
+                              await generateMunicipalityHQReport(selectedIssue, user);
                             } else if (user?.role === ROLES.FIELD_INSPECTOR) {
-                              generateResolutionCertificate(selectedIssue, user);
+                              await generateResolutionCertificate(selectedIssue, user);
                             } else {
-                              generateCitizenResolutionReport(selectedIssue, user);
+                              await generateCitizenResolutionReport(selectedIssue, user);
                             }
                           }}
                           className="w-full py-3 bg-[var(--cyan)]/20 text-[var(--cyan)] font-bold rounded-xl text-xs hover:bg-[var(--cyan)]/30 transition-colors flex items-center justify-center gap-2 shadow-lg"
@@ -1498,7 +1507,8 @@ export default function AdminPanel({ user }: AdminPanelProps) {
               </div>
             </div>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
 
     </div>

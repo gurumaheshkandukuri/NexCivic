@@ -53,8 +53,6 @@ class IssueEventEmitter {
       timestamp: Date.now()
     };
 
-    console.log(`[IssueEvents] Emitting event ${eventType} for complaint ${payload.complaintId || payload.issueId}`);
-    
     const callbacks = this.listeners.get(eventType);
     if (callbacks) {
       callbacks.forEach((cb) => {

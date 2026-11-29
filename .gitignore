@@ -1,6 +1,7 @@
 node_modules/
 build/
 dist/
+dist-server/
 coverage/
 .DS_Store
 *.log
@@ -12,6 +13,7 @@ serviceAccountKey.json
 
 # Temporary & Build files
 *.txt
+!public/robots.txt
 .firebase/
 scratch/
 

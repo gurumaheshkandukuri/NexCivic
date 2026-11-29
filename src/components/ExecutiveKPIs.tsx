@@ -1,4 +1,4 @@
-import React, { useMemo } from "react";
+import React, { useMemo, useState, useEffect } from "react";
 import { 
   FileText, 
   CheckCircle2, 
@@ -11,6 +11,8 @@ import {
   Activity 
 } from "lucide-react";
 import { Issue, UserProfile } from "../types";
+import { ROLES } from "../constants/roles";
+import { getInspectorDirectory, InspectorDirectoryEntry } from "../services/userService";
 import { computeMunicipalityAnalytics } from "../services/analyticsEngine";
 import { calculateExplainableSeverity } from "../services/severityEngine";
 
@@ -21,6 +23,18 @@ interface Props {
 
 export default function ExecutiveKPIs({ issues, inspectors = [] }: Props) {
   const analytics = useMemo(() => computeMunicipalityAnalytics(issues, inspectors), [issues, inspectors]);
+  const [directoryInspectors, setDirectoryInspectors] = useState<InspectorDirectoryEntry[]>([]);
+
+  useEffect(() => {
+    if (inspectors.length > 0) return;
+    let isMounted = true;
+    getInspectorDirectory().then((entries) => {
+      if (isMounted) setDirectoryInspectors(entries);
+    });
+    return () => {
+      isMounted = false;
+    };
+  }, [inspectors.length]);
 
   const criticalCount = useMemo(() => {
     return issues.filter((i) => {
@@ -29,9 +43,37 @@ export default function ExecutiveKPIs({ issues, inspectors = [] }: Props) {
     }).length;
   }, [issues]);
 
-  const activeInspectorsCount = inspectors.filter(
-    (u) => u.role === "FIELD_INSPECTOR"
-  ).length || 4;
+  const activeInspectorsCount = useMemo(() => {
+    if (inspectors.length > 0) {
+      return inspectors.filter(
+        (u) => u.role === ROLES.FIELD_INSPECTOR || (u.role as string) === "FieldInspector"
+      ).length;
+    }
+    if (directoryInspectors.length > 0) {
+      return directoryInspectors.length;
+    }
+    const distinctAssigned = new Set(
+      issues.map((i) => i.assignedInspectorUID).filter((uid): uid is string => typeof uid === "string" && uid.length > 0)
+    );
+    return distinctAssigned.size;
+  }, [inspectors, directoryInspectors, issues]);
+
+  const satisfactionStats = useMemo(() => {
+    const ratedIssues = issues.filter(
+      (i): i is Partial<Issue> & { rating: number } =>
+        typeof i.rating === "number" && Number.isFinite(i.rating) && i.rating >= 1 && i.rating <= 5
+    );
+    if (ratedIssues.length === 0) {
+      return { value: "N/A", trend: "No ratings yet", isPositive: true };
+    }
+    const avgRating = ratedIssues.reduce((sum, i) => sum + i.rating, 0) / ratedIssues.length;
+    const pct = (avgRating / 5) * 100;
+    return {
+      value: `${pct.toFixed(1)}%`,
+      trend: `${avgRating.toFixed(1)}/5 (${ratedIssues.length} rated)`,
+      isPositive: avgRating >= 3.5,
+    };
+  }, [issues]);
 
   const kpis = [
     {
@@ -70,15 +112,15 @@ export default function ExecutiveKPIs({ issues, inspectors = [] }: Props) {
       title: "Active Inspectors",
       value: activeInspectorsCount,
       trend: "Field Personnel",
-      isPositive: true,
+      isPositive: activeInspectorsCount > 0,
       icon: Users,
       color: "from-purple-500/20 to-indigo-500/10 text-purple-400 border-purple-500/20"
     },
     {
       title: "Citizen Satisfaction",
-      value: "94.2%",
-      trend: "+2.1% vs Last Wk",
-      isPositive: true,
+      value: satisfactionStats.value,
+      trend: satisfactionStats.trend,
+      isPositive: satisfactionStats.isPositive,
       icon: Smile,
       color: "from-sky-500/20 to-blue-500/10 text-sky-400 border-sky-500/20"
     }

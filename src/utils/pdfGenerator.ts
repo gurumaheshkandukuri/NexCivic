@@ -383,7 +383,8 @@ async function generateMasterRolePDF(issue: Issue, user: UserProfile, role: 'INS
     pdfHelpers.addText(doc, '7. CITIZEN FEEDBACK', marginX + 5, currentY + 2, 10, 'helvetica', 'bold', [255, 255, 255]);
 
     pdfHelpers.addText(doc, 'Your Rating:', marginX + 5, currentY + 11, 9, 'helvetica', 'bold', grayColor);
-    const rating = Number(issue.rating) || 4;
+    const hasRating = typeof issue.rating === 'number' && Number.isFinite(issue.rating) && issue.rating > 0;
+    const rating = hasRating ? Math.min(5, Math.max(0, Math.round(issue.rating as number))) : 0;
     let starX = marginX + 25;
     for (let s = 1; s <= 5; s++) {
       doc.setTextColor(s <= rating ? 250 : 200, s <= rating ? 200 : 200, s <= rating ? 50 : 200);
@@ -394,11 +395,16 @@ async function generateMasterRolePDF(issue: Issue, user: UserProfile, role: 'INS
 
     pdfHelpers.addText(doc, 'Your Feedback:', marginX + 5, currentY + 19, 9, 'helvetica', 'bold', grayColor);
     doc.setFontSize(9); doc.setTextColor(darkColor[0], darkColor[1], darkColor[2]); doc.setFont('helvetica', 'normal');
-    const feedbackSplit = wrapAndLimit(issue.ratingFeedback || 'Good work. Area is now clean.', 105, 2, 9);
+    const feedbackSplit = wrapAndLimit(
+      issue.ratingFeedback || (hasRating ? 'No written feedback provided.' : 'No citizen rating recorded'),
+      105,
+      2,
+      9
+    );
     doc.text(feedbackSplit, marginX + 28, currentY + 19);
 
     pdfHelpers.drawRoundedRect(doc, marginX + 140, currentY + 7, 35, 12, 3, [230, 250, 230]);
-    pdfHelpers.addCenteredTextToPoint(doc, 'Thank You!', marginX + 157.5, currentY + 14, 9, 'helvetica', 'bold', greenColor);
+    pdfHelpers.addCenteredTextToPoint(doc, hasRating ? 'Thank You!' : 'Not Rated', marginX + 157.5, currentY + 14, 9, 'helvetica', 'bold', greenColor);
 
     currentY += 28; // Advance Y to 256mm
 
@@ -419,18 +425,18 @@ async function generateMasterRolePDF(issue: Issue, user: UserProfile, role: 'INS
 
       const drawAdminCell = (lbl: string, val: string, x: number, y: number) => {
         pdfHelpers.addText(doc, lbl, x, y, 8, 'helvetica', 'bold', grayColor);
-        pdfHelpers.addText(doc, wrapAndLimit(val || '-', 38, 1, 8.5)[0], x, y + 4, 8.5, 'helvetica', 'bold', darkColor);
+        pdfHelpers.addText(doc, wrapAndLimit(val || 'N/A', 38, 1, 8.5)[0], x, y + 4, 8.5, 'helvetica', 'bold', darkColor);
       };
 
-      drawAdminCell('State', issue.state || 'Andhra Pradesh', marginX + 5, currentY + 8);
-      drawAdminCell('District', issue.district || 'Vizianagaram', marginX + 50, currentY + 8);
-      drawAdminCell('ULB', issue.ulb || 'Municipal Corporation', marginX + 95, currentY + 8);
-      drawAdminCell('Ward', (issue as any).ward || 'Ward 12', marginX + 140, currentY + 8);
+      drawAdminCell('State', issue.state || 'N/A', marginX + 5, currentY + 8);
+      drawAdminCell('District', issue.district || 'N/A', marginX + 50, currentY + 8);
+      drawAdminCell('ULB', issue.ulb || 'N/A', marginX + 95, currentY + 8);
+      drawAdminCell('Ward', (issue as any).ward || 'N/A', marginX + 140, currentY + 8);
 
-      drawAdminCell('Category', issue.category || 'General', marginX + 5, currentY + 17);
-      drawAdminCell('Assigned Officer', issue.assignedInspectorName || 'Ramesh Kumar', marginX + 50, currentY + 17);
+      drawAdminCell('Category', issue.category || 'N/A', marginX + 5, currentY + 17);
+      drawAdminCell('Assigned Officer', issue.assignedInspectorName || 'Unassigned', marginX + 50, currentY + 17);
       drawAdminCell('Resolution Time', getDurationString(issue.createdAt, issue.lastUpdatedAt || issue.updatedAt), marginX + 95, currentY + 17);
-      drawAdminCell('SLA Status', 'SLA Compliant (On-Time)', marginX + 140, currentY + 17);
+      drawAdminCell('Workflow Status', issue.status || 'N/A', marginX + 140, currentY + 17);
 
       currentY += secH + 8;
     }
@@ -451,20 +457,20 @@ async function generateMasterRolePDF(issue: Issue, user: UserProfile, role: 'INS
 
       const drawInspCell = (lbl: string, val: string, x: number, y: number, w = 38) => {
         pdfHelpers.addText(doc, lbl, x, y, 7.5, 'helvetica', 'bold', grayColor);
-        const split = wrapAndLimit(val || '-', w, 2, 8);
+        const split = wrapAndLimit(val || 'N/A', w, 2, 8);
         doc.setFontSize(8); doc.setFont('helvetica', 'bold'); doc.setTextColor(darkColor[0], darkColor[1], darkColor[2]);
         doc.text(split, x, y + 3.5);
       };
 
       drawInspCell('Inspection Started', pdfHelpers.formatDate(issue.inspectionStartedAt || issue.createdAt), marginX + 5, currentY + 8);
       drawInspCell('Inspection Completed', pdfHelpers.formatDate(issue.inspectionCompletedAt || issue.lastUpdatedAt || issue.updatedAt), marginX + 50, currentY + 8);
-      drawInspCell('Time Spent', issue.timeSpent || '1 Hour 45 Minutes', marginX + 95, currentY + 8);
-      drawInspCell('Estimated Cost', `₹ ${issue.estimatedCost || '350'}`, marginX + 140, currentY + 8);
+      drawInspCell('Time Spent', issue.timeSpent || 'N/A', marginX + 95, currentY + 8);
+      drawInspCell('Estimated Cost', issue.estimatedCost ? `₹ ${issue.estimatedCost}` : 'N/A', marginX + 140, currentY + 8);
 
-      drawInspCell('Materials Used', issue.materialsUsed || 'Brooms, Shovels, Garbage Bags, Municipal Vehicle', marginX + 5, currentY + 18, 42);
-      drawInspCell('Labour / Team', (issue as any).teamMembers || '2 Sanitation Workers', marginX + 50, currentY + 18);
-      drawInspCell('Officer Remarks', issue.inspectionRemarks || 'Garbage cleaned and disposed properly.', marginX + 95, currentY + 18, 40);
-      drawInspCell('Recommendations', (issue as any).recommendations || 'Awareness created among local shopkeepers.', marginX + 140, currentY + 18, 38);
+      drawInspCell('Materials Used', issue.materialsUsed || 'N/A', marginX + 5, currentY + 18, 42);
+      drawInspCell('Labour / Team', (issue as any).teamMembers || 'N/A', marginX + 50, currentY + 18);
+      drawInspCell('Officer Remarks', issue.inspectionRemarks || 'N/A', marginX + 95, currentY + 18, 40);
+      drawInspCell('Recommendations', (issue as any).recommendations || 'N/A', marginX + 140, currentY + 18, 38);
 
       currentY += secH + 8;
     }
@@ -691,15 +697,6 @@ export async function generateCitizenResolutionReport(issue: Issue, user: UserPr
     const pageHeight = doc.internal.pageSize.getHeight();
     const marginX = 15;
 
-    // STEP 4 DIAGNOSTICS: Verify actual payload
-    console.log("=== PDF GENERATOR PAYLOAD DIAGNOSTICS ===");
-    console.log("issue.complaintId:", issue.complaintId);
-    console.log("issue.imageData:", issue.imageData ? "PRESENT" : "NULL");
-    console.log("issue.imageUrl:", issue.imageUrl ? "PRESENT" : "NULL");
-    console.log("issue.inspectionImages:", issue.inspectionImages);
-    console.log("issue.resolutionImages:", issue.resolutionImages);
-    console.log("=========================================");
-
     // HELPER FUNCTIONS
     const wrapAndLimit = (text: string, maxW: number, maxLines: number, fontSize: number): string[] => {
         try {
@@ -768,7 +765,6 @@ export async function generateCitizenResolutionReport(issue: Issue, user: UserPr
     };
 
     // --- WATERMARK ---
-    console.log("START WATERMARK");
     try {
         pdfHelpers.drawWatermark(doc);
     } catch(e) {
@@ -777,7 +773,6 @@ export async function generateCitizenResolutionReport(issue: Issue, user: UserPr
     }
 
     // --- HEADER BANNER ---
-    console.log("START HEADER");
     try {
         doc.setFillColor(navyColor[0], navyColor[1], navyColor[2]);
         doc.rect(0, 0, pageWidth, 28, 'F');
@@ -798,7 +793,6 @@ export async function generateCitizenResolutionReport(issue: Issue, user: UserPr
     }
 
     // --- COMPLAINT INFORMATION ---
-    console.log("START COMPLAINT");
     try {
         let currentY = 44;
         pdfHelpers.drawRoundedRect(doc, marginX, currentY, 180, 32, 4, null, [220, 220, 220]);
@@ -841,7 +835,6 @@ export async function generateCitizenResolutionReport(issue: Issue, user: UserPr
     }
 
     // --- CITIZEN INFORMATION ---
-    console.log("START CITIZEN");
     let currentY = 82;
     try {
         pdfHelpers.drawRoundedRect(doc, marginX, currentY, 85, 42, 4, null, [220, 220, 220]);
@@ -867,7 +860,6 @@ export async function generateCitizenResolutionReport(issue: Issue, user: UserPr
     }
 
     // --- COMPLAINT DESCRIPTION ---
-    console.log("START DESCRIPTION");
     try {
         pdfHelpers.drawRoundedRect(doc, marginX + 90, currentY, 90, 42, 4, null, [220, 220, 220]);
         pdfHelpers.drawRoundedRect(doc, marginX + 90, currentY - 3, 60, 8, 4, navyColor);
@@ -884,7 +876,6 @@ export async function generateCitizenResolutionReport(issue: Issue, user: UserPr
     }
 
     // --- RESOLUTION TIMELINE ---
-    console.log("START TIMELINE");
     try {
         currentY = 130;
         pdfHelpers.drawRoundedRect(doc, marginX, currentY, 180, 32, 4, null, [220, 220, 220]);
@@ -941,7 +932,6 @@ export async function generateCitizenResolutionReport(issue: Issue, user: UserPr
     }
 
     // --- RESOLUTION SUMMARY ---
-    console.log("START SUMMARY");
     try {
         currentY = 168;
         pdfHelpers.drawRoundedRect(doc, marginX, currentY, 65, 56, 4, null, [220, 220, 220]);
@@ -969,7 +959,6 @@ export async function generateCitizenResolutionReport(issue: Issue, user: UserPr
     }
 
     // --- BEFORE & AFTER EVIDENCE ---
-    console.log("START EVIDENCE");
     try {
         pdfHelpers.drawRoundedRect(doc, marginX + 70, currentY, 118, 56, 4, null, [220, 220, 220]);
         pdfHelpers.drawRoundedRect(doc, marginX + 70, currentY - 3, 60, 8, 4, navyColor);
@@ -1054,14 +1043,8 @@ export async function generateCitizenResolutionReport(issue: Issue, user: UserPr
                     }
 
                     if (finalB64) {
-                       console.log("ADDING IMAGE");
-                       console.log(xPos - offsetX, imgY + 6 - offsetY, renderW, renderH);
-                       console.log(label + " | format:" + format + " | renderW:" + renderW + " | renderH:" + renderH + " | offsetX:" + offsetX + " | offsetY:" + offsetY);
                        doc.addImage(finalB64, format, xPos - offsetX, imgY + 6 - offsetY, renderW, renderH);
-                       console.log("DRAW SUCCESS");
-                       console.log(`Image drawn successfully with its coordinates: x=${xPos - offsetX}, y=${imgY + 6 - offsetY}, w=${renderW}, h=${renderH}`);
                     } else {
-                       console.log(`[FAILURE] safeAddImage failed for ${label}: Image data could not be parsed.`);
                        pdfHelpers.addCenteredTextToPoint(doc, 'Not Available', xPos + (imgW/2), imgY + 6 + (imgH/2), 8, 'helvetica', 'italic', grayColor);
                     }
                 } catch(e) {
@@ -1081,15 +1064,8 @@ export async function generateCitizenResolutionReport(issue: Issue, user: UserPr
         const img2Url = (issue.inspectionImages && issue.inspectionImages.length > 0) ? issue.inspectionImages[0] : null;
         const img3Url = (issue.resolutionImages && issue.resolutionImages.length > 0) ? issue.resolutionImages[0] : null;
 
-        console.log("Citizen image begins with", img1Url ? img1Url.substring(0,30) : "NULL");
-        console.log("Inspection image begins with", img2Url ? img2Url.substring(0,30) : "NULL");
-        console.log("Resolved image begins with", img3Url ? img3Url.substring(0,30) : "NULL");
-
-        console.log("Rendering Card 1\nx=" + (marginX + 72) + "\ny=" + imgY);
         await renderImageBlock('Citizen Submission', img1Url || null, pdfHelpers.formatDateMultiline(issue.createdAt), marginX + 72, [120, 100, 200]);
-        console.log("Rendering Card 2\nx=" + (marginX + 111) + "\ny=" + imgY);
         await renderImageBlock('Inspection', img2Url || null, 'Inspection Phase', marginX + 111, [40, 120, 220]);
-        console.log("Rendering Card 3\nx=" + (marginX + 150) + "\ny=" + imgY);
         await renderImageBlock('Resolved', img3Url || null, pdfHelpers.formatDateMultiline(issue.lastUpdatedAt || issue.updatedAt), marginX + 150, greenColor);
     } catch(e) {
         console.error("EVIDENCE SECTION FAILED", e);
@@ -1097,7 +1073,6 @@ export async function generateCitizenResolutionReport(issue: Issue, user: UserPr
     }
 
     // --- CITIZEN FEEDBACK ---
-    console.log("START FEEDBACK");
     try {
         currentY = 228;
         pdfHelpers.drawRoundedRect(doc, marginX, currentY, 180, 28, 4, null, [220, 220, 220]);
@@ -1105,7 +1080,8 @@ export async function generateCitizenResolutionReport(issue: Issue, user: UserPr
         pdfHelpers.addText(doc, '7. CITIZEN FEEDBACK', marginX + 5, currentY + 2, 10, 'helvetica', 'bold', [255,255,255]);
         
         pdfHelpers.addText(doc, 'Your Rating:', marginX + 5, currentY + 12, 9, 'helvetica', 'bold', grayColor);
-        const rating = Number(issue.rating) || 0;
+        const hasCitizenRating = typeof issue.rating === 'number' && Number.isFinite(issue.rating) && issue.rating > 0;
+        const rating = hasCitizenRating ? Math.min(5, Math.max(0, Math.round(issue.rating as number))) : 0;
         let starX = marginX + 25;
         for(let s=1; s<=5; s++) {
             doc.setTextColor(s <= rating ? 250 : 200, s <= rating ? 200 : 200, s <= rating ? 50 : 200);
@@ -1116,24 +1092,27 @@ export async function generateCitizenResolutionReport(issue: Issue, user: UserPr
         
         pdfHelpers.addText(doc, 'Your Feedback:', marginX + 5, currentY + 21, 9, 'helvetica', 'bold', grayColor);
         doc.setFontSize(9); doc.setTextColor(darkColor[0], darkColor[1], darkColor[2]); doc.setFont('helvetica', 'normal');
-        const feedbackSplit = wrapAndLimit(issue.ratingFeedback || 'No feedback submitted.', 105, 2, 9);
+        const feedbackSplit = wrapAndLimit(
+            issue.ratingFeedback || (hasCitizenRating ? 'No written feedback provided.' : 'No citizen rating recorded'),
+            105,
+            2,
+            9
+        );
         doc.text(feedbackSplit, marginX + 28, currentY + 21);
         
         pdfHelpers.drawRoundedRect(doc, marginX + 140, currentY + 8, 35, 12, 3, [230, 250, 230]);
-        pdfHelpers.addCenteredTextToPoint(doc, 'Thank You!', marginX + 157.5, currentY + 15, 9, 'helvetica', 'bold', greenColor);
+        pdfHelpers.addCenteredTextToPoint(doc, hasCitizenRating ? 'Thank You!' : 'Not Rated', marginX + 157.5, currentY + 15, 9, 'helvetica', 'bold', greenColor);
     } catch(e) {
         console.error("CITIZEN FEEDBACK FAILED", e);
         throw e;
     }
 
     // --- FOOTER ---
-    console.log("START FOOTER");
     try {
         const footerY = 258;
         if (footerY + 30 > pageHeight) {
             console.error("FOOTER COORDINATES EXCEED PAGE HEIGHT");
         }
-        console.log("FOOTER START");
         doc.setFillColor(navyColor[0], navyColor[1], navyColor[2]);
         doc.rect(0, footerY, pageWidth, 30, 'F');
         
@@ -1169,7 +1148,6 @@ export async function generateCitizenResolutionReport(issue: Issue, user: UserPr
         
         pdfHelpers.addCenterText(doc, `Page 1 of 1`, pageHeight - 3, 9, 'helvetica', 'normal', darkColor);
         
-        console.log("PDF SAVE");
         doc.save(`Citizen_Resolution_Report_${issue.complaintId || issue.uid}.pdf`);
     } catch(e) {
         console.error("FOOTER FAILED", e);

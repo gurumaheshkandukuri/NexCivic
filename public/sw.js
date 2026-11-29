@@ -1,6 +1,6 @@
 // NexCivic Smart Service Worker (Sprint 9 — PWA Production Hardening)
 
-const APP_VERSION = '1.0.3';
+const APP_VERSION = '1.0.5';
 const CACHE_PREFIX = 'nexcivic-';
 const CACHE_NAME = `${CACHE_PREFIX}shell-v${APP_VERSION}`;
 
@@ -83,10 +83,24 @@ self.addEventListener('activate', (event) => {
 // 3. Fetch Event — Chrome Required PWA Fetch Handler
 self.addEventListener('fetch', (event) => {
   const { request } = event;
-  const url = new URL(request.url);
+  let url;
+  try {
+    url = new URL(request.url);
+  } catch {
+    return;
+  }
 
-  // Skip non-GET requests (e.g. Firestore writes, POST APIs)
+  // Let browser natively handle all cross-origin requests (CDN scripts/fonts, Firebase, extensions, etc.)
+  if (url.origin !== self.location.origin) {
+    return;
+  }
+
+  // Skip non-GET requests and crawler metadata files
   if (request.method !== 'GET') {
+    return;
+  }
+
+  if (url.pathname === '/robots.txt' || url.pathname === '/sitemap.xml') {
     return;
   }
 

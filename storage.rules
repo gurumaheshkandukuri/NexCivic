@@ -1,7 +1,11 @@
 rules_version = '2';
 service firebase.storage {
   match /b/{bucket}/o {
-    
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
     // Helper function to check if path contains path traversal attempts
     function isSafePath(filename) {
       return !filename.matches('.*\\.\\..*') && !filename.matches('.*\\/.*');
@@ -9,45 +13,104 @@ service firebase.storage {
 
     // Helper function for allowed image content types
     function isAllowedImageType() {
-      return request.resource.contentType == 'image/jpeg' ||
-             request.resource.contentType == 'image/jpg' ||
-             request.resource.contentType == 'image/png' ||
-             request.resource.contentType == 'image/webp';
+      return request.resource != null && (
+        request.resource.contentType == 'image/jpeg' ||
+        request.resource.contentType == 'image/jpg' ||
+        request.resource.contentType == 'image/png' ||
+        request.resource.contentType == 'image/webp'
+      );
     }
 
     // Helper function for file size (max 5MB)
     function isWithinSizeLimit() {
-      return request.resource.size > 0 && request.resource.size <= 5 * 1024 * 1024;
+      return request.resource != null &&
+        request.resource.size > 0 &&
+        request.resource.size <= 5 * 1024 * 1024;
     }
 
-    // Match issue evidence files
-    match /issues/{complaintId}/{stage}/{filename} {
-      allow read: if request.auth != null;
-      allow write: if request.auth != null &&
-                      isSafePath(filename) &&
-                      isAllowedImageType() &&
-                      isWithinSizeLimit();
-      allow delete: if false;
+    function issueExists(issueId) {
+      return firestore.exists(/databases/(default)/documents/issues/$(issueId));
     }
 
-    // Match citizen uploads
-    match /issues/{complaintId}/{filename} {
-      allow read: if request.auth != null;
-      allow write: if request.auth != null &&
-                      isSafePath(filename) &&
-                      isAllowedImageType() &&
-                      isWithinSizeLimit();
-      allow delete: if false;
+    function getIssueData(issueId) {
+      return firestore.get(/databases/(default)/documents/issues/$(issueId)).data;
     }
 
-    // Match profile pictures
+    function userExists() {
+      return isSignedIn() &&
+        firestore.exists(/databases/(default)/documents/users/$(request.auth.uid));
+    }
+
+    function getUserData() {
+      return firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isIssueReader(issueId) {
+      let issue = issueExists(issueId) ? getIssueData(issueId) : null;
+      return issue != null && (
+        (('isPublic' in issue) && issue.isPublic == true) ||
+        isIssueContributor(issueId)
+      );
+    }
+
+    function isIssueContributor(issueId) {
+      let issue = issueExists(issueId) ? getIssueData(issueId) : null;
+      let u = userExists() ? getUserData() : null;
+      return isSignedIn() && issue != null && u != null && (
+        issue.reportedByUID == request.auth.uid ||
+        (('assignedInspectorUID' in issue) && issue.assignedInspectorUID == request.auth.uid) ||
+        (
+          ('role' in u) &&
+          (u.role == 'FIELD_INSPECTOR' || u.role == 'FieldInspector') &&
+          ('assignedState' in u) && u.assignedState != null &&
+          ('assignedDistrict' in u) && u.assignedDistrict != null &&
+          issue.state == u.assignedState &&
+          issue.district == u.assignedDistrict
+        ) ||
+        (
+          ('role' in u) &&
+          (u.role == 'MUNICIPALITY_HQ' || u.role == 'MunicipalityHQ' || u.role == 'MunicipalityMgr') &&
+          ('assignedState' in u) && u.assignedState != null &&
+          issue.state == u.assignedState
+        )
+      );
+    }
+
+    // Match issue evidence files (before/after inspections) - prevent overwriting existing objects
+    match /issues/{issueId}/{stage}/{filename} {
+      allow read: if isIssueReader(issueId);
+      allow create: if isSignedIn() &&
+        resource == null &&
+        isIssueContributor(issueId) &&
+        isSafePath(filename) &&
+        isAllowedImageType() &&
+        isWithinSizeLimit();
+      allow update, delete: if false;
+    }
+
+    // Match citizen uploads for an issue - prevent overwriting existing objects
+    match /issues/{issueId}/{filename} {
+      allow read: if isIssueReader(issueId);
+      allow create: if isSignedIn() &&
+        resource == null &&
+        isIssueContributor(issueId) &&
+        isSafePath(filename) &&
+        isAllowedImageType() &&
+        isWithinSizeLimit();
+      allow update, delete: if false;
+    }
+
+    // Match profile pictures (owner only, prevent overwrite without explicit delete)
     match /users/{userId}/{filename} {
-      allow read: if request.auth != null;
-      allow write: if request.auth != null && request.auth.uid == userId &&
-                      isSafePath(filename) &&
-                      isAllowedImageType() &&
-                      isWithinSizeLimit();
-      allow delete: if request.auth != null && request.auth.uid == userId;
+      allow read: if isSignedIn() && request.auth.uid == userId;
+      allow create: if isSignedIn() &&
+        request.auth.uid == userId &&
+        resource == null &&
+        isSafePath(filename) &&
+        isAllowedImageType() &&
+        isWithinSizeLimit();
+      allow update: if false;
+      allow delete: if isSignedIn() && request.auth.uid == userId;
     }
   }
 }

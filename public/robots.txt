@@ -1,0 +1,8 @@
+User-agent: *
+Allow: /
+Disallow: /dashboard
+Disallow: /report
+Disallow: /profile
+Disallow: /auth
+
+Sitemap: https://nexcivic-49dbe.web.app/sitemap.xml

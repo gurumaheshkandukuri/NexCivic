@@ -4,7 +4,20 @@ import { Award, TrendingUp, FileText, CheckCircle, AlertTriangle, MapPin, Tag, C
 import { useState } from 'react';
 import { useLiveIssues } from '../hooks/useLiveIssues';
 import ComplaintDetailsModal from './ComplaintDetailsModal';
-import { getStatusBadgeClass } from '../constants/status';
+import { STATUS, getStatusBadgeClass } from '../constants/status';
+
+const PENDING_ISSUE_STATUSES: string[] = [
+  STATUS.SUBMITTED,
+  STATUS.ASSIGNED,
+  STATUS.ACCEPTED,
+  STATUS.INSPECTION_STARTED,
+  STATUS.INSPECTION_COMPLETED,
+  STATUS.AWAITING_HQ_REVIEW,
+  STATUS.IN_PROGRESS,
+  STATUS.RECOMMENDED_RESOLUTION,
+  STATUS.RECOMMENDED_REJECTION,
+  'Open',
+];
 
 interface CitizenDashboardProps {
   user: UserProfile;
@@ -62,7 +75,7 @@ export default function CitizenDashboard({ user }: CitizenDashboardProps) {
             <CheckCircle className="h-6 w-6 text-green-400 mr-4" />
             <div>
               <p className="text-sm text-gray-400">Issues Resolved</p>
-              <p className="text-2xl font-bold text-white">{userIssues.filter(i => i.status === 'Resolved').length}</p>
+              <p className="text-2xl font-bold text-white">{userIssues.filter(i => i.status === STATUS.RESOLVED || (i.status as string) === 'RESOLVED').length}</p>
             </div>
           </div>
         </div>
@@ -71,7 +84,7 @@ export default function CitizenDashboard({ user }: CitizenDashboardProps) {
             <AlertTriangle className="h-6 w-6 text-yellow-400 mr-4" />
             <div>
               <p className="text-sm text-gray-400">Pending Issues</p>
-              <p className="text-2xl font-bold text-white">{userIssues.filter(i => i.status === 'Open' || i.status === 'In Progress').length}</p>
+              <p className="text-2xl font-bold text-white">{userIssues.filter(i => PENDING_ISSUE_STATUSES.includes(i.status)).length}</p>
             </div>
           </div>
         </div>
@@ -132,8 +145,15 @@ export default function CitizenDashboard({ user }: CitizenDashboardProps) {
               <p className="text-gray-400 font-medium">Loading your reports...</p>
             </div>
           ) : userIssues.length > 0 ? (
-            userIssues.slice(0, 9).map((issue) => (
-              <div key={issue.id} className={`${clayCardStyle} flex flex-col group cursor-pointer hover:ring-2 hover:ring-cyan-500/50`} onClick={() => setSelectedIssue(issue)}>
+            userIssues.slice(0, 9).map((issue) => {
+              const issueKey = issue.uid || (issue as any).id || issue.complaintId;
+              const formattedLocation =
+                (issue as any).address ||
+                [issue.landmark, issue.area, issue.ulb, issue.district, issue.state].filter(Boolean).join(', ') ||
+                'Location not specified';
+
+              return (
+              <div key={issueKey} className={`${clayCardStyle} flex flex-col group cursor-pointer hover:ring-2 hover:ring-cyan-500/50`} onClick={() => setSelectedIssue(issue)}>
                 {(issue.imageUrl || issue.imageData) && (
                   <div className="w-full h-40 mb-4 rounded-lg overflow-hidden">
                     <img src={issue.imageUrl || issue.imageData || ""} alt={issue.title} className="w-full h-full object-cover transform group-hover:scale-105 transition-transform duration-300" />
@@ -153,7 +173,7 @@ export default function CitizenDashboard({ user }: CitizenDashboardProps) {
 
                 <div className="flex items-center text-xs text-gray-400 mb-4">
                     <MapPin className="w-3 h-3 mr-2" />
-                    <span className="truncate">{issue.address}</span>
+                    <span className="truncate">{formattedLocation}</span>
                 </div>
 
                 <div className="border-t border-slate-700/50 mt-auto pt-3 flex justify-between items-center text-xs text-gray-500">
@@ -162,11 +182,12 @@ export default function CitizenDashboard({ user }: CitizenDashboardProps) {
                         <span>{issue.createdAt && issue.createdAt.seconds ? new Date(issue.createdAt.seconds * 1000).toLocaleDateString() : 'N/A'}</span>
                     </div>
                     <div className="font-bold text-cyan-400">
-                      +{issue.confirmCount || 0} Confirmations
+                      +{issue.communitySupportCount ?? 0} Confirmations
                     </div>
                 </div>
               </div>
-            ))
+              );
+            })
           ) : (
             <div className={`md:col-span-2 lg:col-span-3 ${clayCardStyle} text-center py-12 flex flex-col items-center justify-center`}>
               <FileText className="w-12 h-12 text-gray-600 mb-4" />

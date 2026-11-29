@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { createPortal } from 'react-dom';
 import { getStatusBadgeClass } from '../constants/status';
 import { Issue, UserProfile } from '../types';
 import { addCommentToIssue, submitIssueRating } from '../services/issueService';
@@ -71,10 +72,10 @@ export default function ComplaintDetailsModal({ issue, user, onClose, onRefresh 
 
   const locationText = [issue.landmark, issue.area, issue.ulb, issue.district, issue.state].filter(Boolean).join(', ');
 
-  return (
-    <div className="fixed inset-0 bg-black/80 z-50 overflow-y-auto flex items-end sm:items-center justify-center p-2 sm:p-4 md:p-6 backdrop-blur-sm" onClick={onClose}>
+  const modalContent = (
+    <div className="fixed inset-0 z-[9999] flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm overflow-y-auto" onClick={onClose}>
       <div 
-        className="glass max-w-2xl w-full bg-slate-900 rounded-2xl sm:rounded-3xl border border-slate-700 max-h-[85vh] sm:max-h-[90vh] my-auto flex flex-col text-left relative overflow-hidden shadow-2xl shrink-0"
+        className="glass max-w-2xl w-full my-auto bg-slate-900 rounded-2xl sm:rounded-3xl border border-slate-700 max-h-[90vh] overflow-y-auto flex flex-col text-left relative shadow-2xl shrink-0"
         onClick={(e) => e.stopPropagation()}
         id="resolution-report-content"
       >
@@ -305,4 +306,9 @@ export default function ComplaintDetailsModal({ issue, user, onClose, onRefresh 
       </div>
     </div>
   );
+
+  if (typeof document === 'undefined') {
+    return modalContent;
+  }
+  return createPortal(modalContent, document.body);
 }

@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, lazy, Suspense } from "react";
 import { onAuthStateChanged } from "firebase/auth";
 import { auth } from "./firebase-init";
 import { authService } from "./services/authService";
@@ -17,19 +17,11 @@ import {
 import { ROLES } from "./constants/roles";
 import { UserProfile } from "./types";
 
-// Import modules
+// Eager Landing Shell & Core Infrastructure
 import Navbar from "./components/Navbar";
 import LandingHero from "./components/LandingHero";
 import AboutSection from "./components/AboutSection";
-import ReportIssue from "./components/ReportIssue";
-import CitizenDashboard from "./components/CitizenDashboard";
-import AdminPanel from "./components/AdminPanel";
-import MunicipalityMgrDashboard from "./components/MunicipalityMgrDashboard";
-import MapExplorer from "./components/MapExplorer";
-import AuthPage from "./components/AuthPage";
 import Logo from "./components/Logo";
-import TelanganaDashboard from "./components/TelanganaDashboard";
-import ProfilePage from "./components/ProfilePage";
 import InstallPwaModal from "./components/InstallPwaModal";
 import OfflineBanner from "./components/OfflineBanner";
 import PwaUpdateToast from "./components/PwaUpdateToast";
@@ -37,9 +29,30 @@ import SyncStatus from "./components/SyncStatus";
 import { queueManager } from "./services/queueManager";
 import NotificationPermissionModal from "./components/NotificationPermissionModal";
 import NotificationToast from "./components/NotificationToast";
-import NotificationCenter from "./components/NotificationCenter";
 import { subscribeNotifications, NotificationPayload } from "./services/notificationService";
 import { notificationWorkflow } from "./services/notificationWorkflow";
+
+// Route & Drawer Code Splitting
+const ReportIssue = lazy(() => import("./components/ReportIssue"));
+const CitizenDashboard = lazy(() => import("./components/CitizenDashboard"));
+const AdminPanel = lazy(() => import("./components/AdminPanel"));
+const MunicipalityMgrDashboard = lazy(() => import("./components/MunicipalityMgrDashboard"));
+const MapExplorer = lazy(() => import("./components/MapExplorer"));
+const AuthPage = lazy(() => import("./components/AuthPage"));
+const TelanganaDashboard = lazy(() => import("./components/TelanganaDashboard"));
+const ProfilePage = lazy(() => import("./components/ProfilePage"));
+const NotificationCenter = lazy(() => import("./components/NotificationCenter"));
+
+function RouteSuspenseFallback() {
+  return (
+    <div className="min-h-[50vh] flex flex-col items-center justify-center gap-3 py-16">
+      <div className="w-9 h-9 border-4 border-cyan-500/30 border-t-cyan-400 rounded-full animate-spin" />
+      <span className="text-[11px] font-mono uppercase tracking-widest text-cyan-400 font-bold">
+        Loading Module...
+      </span>
+    </div>
+  );
+}
 
 export default function App() {
   const [user, setUser] = useState<UserProfile | null>(null);
@@ -47,6 +60,23 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<string>("landing");
   const [loading, setLoading] = useState(true);
   const [authError, setAuthError] = useState<string>("");
+  const [analyticsConsent, setAnalyticsConsent] = useState<"granted" | "denied" | null>(() => {
+    try {
+      const stored = localStorage.getItem("nexcivic_analytics_consent");
+      return stored === "granted" || stored === "denied" ? stored : null;
+    } catch {
+      return null;
+    }
+  });
+
+  const handleAnalyticsConsent = (choice: "granted" | "denied") => {
+    setAnalyticsConsent(choice);
+    try {
+      localStorage.setItem("nexcivic_analytics_consent", choice);
+    } catch {
+      // Ignore storage failures in restricted browsing modes
+    }
+  };
 
   // Notification Infrastructure States
   const [notifications, setNotifications] = useState<NotificationPayload[]>([]);
@@ -204,12 +234,14 @@ export default function App() {
         user={user} 
         activeTab={activeTab} 
         setActiveTab={setActiveTab} 
+        notifications={notifications}
+        unreadCount={unreadCount}
         onOpenNotification={() => setIsNotifCenterOpen(true)}
         onOpenNotificationCenter={() => setIsNotifCenterOpen(true)}
       />
 
       {/* Main active route renders */}
-      <main className="relative z-10 pt-16 md:pt-20 pb-20 md:pb-0 flex-1 w-full max-w-[100vw] overflow-x-hidden">
+      <main className="relative pt-16 md:pt-20 pb-20 md:pb-0 flex-1 w-full max-w-[100vw] overflow-x-clip">
         
         {activeTab === "landing" && (
           <div className="animate-fadeIn">
@@ -222,64 +254,68 @@ export default function App() {
           </div>
         )}
 
-        {activeTab === "map" && (
-          <div className="animate-fadeIn">
-            <MapExplorer 
-              user={user} 
-            />
-          </div>
-        )}
-
-        {activeTab === "telangana" && (
-          <div className="animate-fadeIn">
-            <TelanganaDashboard />
-          </div>
-        )}
-
-        {activeTab === "report" && isCitizen(user) && (
-          <div className="animate-fadeIn">
-            <ReportIssue 
-              user={user!} 
-              onSuccess={handleRefresh} 
-              setActiveTab={setActiveTab} 
-            />
-          </div>
-        )}
-
-        {activeTab === "dashboard" && (
-          <div className="animate-fadeIn">
-            {user ? (
-              isCitizen(user) ? (
-                <CitizenDashboard 
+        {activeTab !== "landing" && (
+          <Suspense fallback={<RouteSuspenseFallback />}>
+            {activeTab === "map" && (
+              <div className="animate-fadeIn">
+                <MapExplorer 
                   user={user} 
                 />
-              ) : isHQ(user) ? (
-                <MunicipalityMgrDashboard 
-                  user={user} 
-                />
-              ) : (
-                <AdminPanel 
-                  user={user} 
-                />
-              )
-            ) : (
-              <AuthPage onSuccess={handleRefresh} />
+              </div>
             )}
-          </div>
-        )}
 
-        {activeTab === "profile" && user && (
-          <div className="animate-fadeIn">
-            <ProfilePage 
-              user={user} 
-            />
-          </div>
-        )}
+            {activeTab === "telangana" && (
+              <div className="animate-fadeIn">
+                <TelanganaDashboard />
+              </div>
+            )}
 
-        {activeTab === "auth" && (
-          <div className="animate-fadeIn">
-            <AuthPage onSuccess={() => setActiveTab("dashboard")} globalError={authError} />
-          </div>
+            {activeTab === "report" && isCitizen(user) && (
+              <div className="animate-fadeIn">
+                <ReportIssue 
+                  user={user!} 
+                  onSuccess={handleRefresh} 
+                  setActiveTab={setActiveTab} 
+                />
+              </div>
+            )}
+
+            {activeTab === "dashboard" && (
+              <div className="animate-fadeIn">
+                {user ? (
+                  isCitizen(user) ? (
+                    <CitizenDashboard 
+                      user={user} 
+                    />
+                  ) : isHQ(user) ? (
+                    <MunicipalityMgrDashboard 
+                      user={user} 
+                    />
+                  ) : (
+                    <AdminPanel 
+                      user={user} 
+                    />
+                  )
+                ) : (
+                  <AuthPage onSuccess={handleRefresh} />
+                )}
+              </div>
+            )}
+
+            {activeTab === "profile" && user && (
+              <div className="animate-fadeIn">
+                <ProfilePage 
+                  user={user} 
+                />
+              </div>
+            )}
+
+            {activeTab === "auth" && (
+              <div className="animate-fadeIn">
+                <AuthPage onSuccess={() => setActiveTab("dashboard")} globalError={authError} />
+              </div>
+            )}
+          </Suspense>
         )}
 
       </main>
@@ -422,19 +458,52 @@ export default function App() {
         onOpenCenter={() => setIsNotifCenterOpen(true)} 
       />
 
-      {/* Notification Center Drawer */}
-      <NotificationCenter 
-        isOpen={isNotifCenterOpen} 
-        onClose={() => setIsNotifCenterOpen(false)} 
-        notifications={notifications} 
-        unreadCount={unreadCount} 
-        userUID={user?.uid || ""} 
-        userRole={user?.role}
-        onOpenNotification={() => {
-          setActiveTab("dashboard");
-          setIsNotifCenterOpen(false);
-        }}
-      />
+      {/* Notification Center Drawer (Lazy-loaded on open) */}
+      {isNotifCenterOpen && (
+        <Suspense fallback={null}>
+          <NotificationCenter 
+            isOpen={isNotifCenterOpen} 
+            onClose={() => setIsNotifCenterOpen(false)} 
+            notifications={notifications} 
+            unreadCount={unreadCount} 
+            userUID={user?.uid || ""} 
+            userRole={user?.role}
+            onOpenNotification={() => {
+              setActiveTab("dashboard");
+              setIsNotifCenterOpen(false);
+            }}
+          />
+        </Suspense>
+      )}
+
+      {/* Privacy & Analytics Consent Banner (defaults to untracked until accepted) */}
+      {analyticsConsent === null && (
+        <div
+          role="dialog"
+          aria-label="Privacy and analytics preferences"
+          className="fixed bottom-16 md:bottom-4 left-3 right-3 md:left-auto md:right-4 md:max-w-md z-50 bg-[#0b0f19]/95 backdrop-blur-xl border border-white/10 rounded-2xl p-4 shadow-2xl text-left flex flex-col gap-3"
+        >
+          <p className="text-[11px] text-slate-300 leading-relaxed">
+            NexCivic respects your privacy. Optional analytics remain disabled by default, and zero personal details or complaint data are shared.
+          </p>
+          <div className="flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => handleAnalyticsConsent("denied")}
+              className="px-3 py-1.5 rounded-lg border border-slate-700 text-[11px] font-semibold text-slate-300 hover:text-white hover:bg-white/5 cursor-pointer"
+            >
+              Decline
+            </button>
+            <button
+              type="button"
+              onClick={() => handleAnalyticsConsent("granted")}
+              className="px-3 py-1.5 rounded-lg bg-[var(--cyan)] text-slate-950 text-[11px] font-bold hover:opacity-90 cursor-pointer"
+            >
+              Accept
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -3,25 +3,38 @@ import {
   doc, 
   setDoc, 
   getDocs, 
-  deleteDoc, 
   query, 
   where, 
   serverTimestamp, 
   writeBatch
 } from "firebase/firestore";
 import { db, OperationType, handleFirestoreError } from "../firebase-init";
-import { ImportBatch, SurveyResponse } from "../types";
+import { ImportBatch, SurveyResponse, UserProfile } from "../types";
+import { ROLES } from "../constants/roles";
+
+function isAuthorizedHQ(user?: UserProfile): boolean {
+  return !!user && (
+    user.role === ROLES.MUNICIPALITY_HQ ||
+    (user.role as string) === "MunicipalityHQ" ||
+    (user.role as string) === "MunicipalityMgr"
+  );
+}
 
 // ==========================================
 // IMPORT BATCH OPERATIONS
 // ==========================================
-export async function createImportBatch(batchData: Partial<ImportBatch>): Promise<string | undefined> {
+export async function createImportBatch(batchData: Partial<ImportBatch>, user?: UserProfile): Promise<string | undefined> {
   const path = "import_batches";
   try {
+    if (user && !isAuthorizedHQ(user)) {
+      throw new Error("Unauthorized: Only Municipality HQ can create import batches.");
+    }
     const dRef = doc(collection(db, "import_batches"));
     await setDoc(dRef, {
       ...batchData,
       id: dRef.id,
+      state: user?.assignedState || (batchData as any).state || null,
+      createdByUID: user?.uid || null,
       createdAt: serverTimestamp()
     });
     return dRef.id;
@@ -31,10 +44,16 @@ export async function createImportBatch(batchData: Partial<ImportBatch>): Promis
   }
 }
 
-export async function getImportBatches(): Promise<ImportBatch[]> {
+export async function getImportBatches(user?: UserProfile): Promise<ImportBatch[]> {
   const path = "import_batches";
   try {
-    const snap = await getDocs(collection(db, "import_batches"));
+    if (user && !isAuthorizedHQ(user)) {
+      return [];
+    }
+    const q = user?.assignedState
+      ? query(collection(db, "import_batches"), where("state", "==", user.assignedState))
+      : collection(db, "import_batches");
+    const snap = await getDocs(q);
     return snap.docs.map(d => d.data() as ImportBatch);
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
@@ -42,13 +61,19 @@ export async function getImportBatches(): Promise<ImportBatch[]> {
   }
 }
 
-export async function deleteImportBatchCascade(batchId: string, type: 'issues' | 'survey'): Promise<void> {
+export async function deleteImportBatchCascade(batchId: string, type: 'issues' | 'survey', user?: UserProfile): Promise<void> {
   if (batchId === undefined) return;
   try {
+    if (user && !isAuthorizedHQ(user)) {
+      throw new Error("Unauthorized: Only Municipality HQ can delete import batches.");
+    }
+
     const batch = writeBatch(db);
 
     if (type === "issues") {
-      const q = query(collection(db, "issues"), where("importBatch", "==", batchId));
+      const q = user?.assignedState
+        ? query(collection(db, "issues"), where("importBatch", "==", batchId), where("state", "==", user.assignedState))
+        : query(collection(db, "issues"), where("importBatch", "==", batchId));
       const snap = await getDocs(q);
       snap.docs.forEach((d) => {
         batch.delete(doc(db, "issues", d.id));

@@ -26,6 +26,22 @@ export function escapeHTML(str: string): string {
 }
 
 /**
+ * Allows ONLY HTTPS URLs or strict raster Data URLs (JPEG/PNG/WebP base64).
+ * Rejects javascript:, data:text/html, and SVG/script image vectors.
+ */
+export function sanitizeImageSrc(src: string | null | undefined): string | null {
+  if (!src || typeof src !== "string") return null;
+  const trimmed = src.trim();
+  if (/^https:\/\//i.test(trimmed)) {
+    return trimmed;
+  }
+  if (/^data:image\/(jpeg|jpg|png|webp);base64,[a-zA-Z0-9+/=]+$/i.test(trimmed)) {
+    return trimmed;
+  }
+  return null;
+}
+
+/**
  * Deeply sanitizes nested objects & arrays without mutating the original object (Immutable)
  */
 export function sanitizeObject<T>(obj: T): T {

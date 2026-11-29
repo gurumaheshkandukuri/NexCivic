@@ -9,6 +9,7 @@ export interface UseLiveIssuesOptions {
   role?: string;
   state?: string;
   district?: string;
+  maxResults?: number;
   filters?: {
     category?: string;
     priority?: string;
@@ -30,6 +31,7 @@ export function useLiveIssues(options: UseLiveIssuesOptions) {
   const userId = options.userId;
   const state = options.state;
   const district = options.district;
+  const maxResults = options.maxResults;
   const enabled = options.enabled;
   const filtersKey = JSON.stringify(options.filters);
 
@@ -50,7 +52,7 @@ export function useLiveIssues(options: UseLiveIssuesOptions) {
 
     setIsSyncing(true);
 
-    const listenerKey = `${scope}:${userId || ""}:${state || ""}:${district || ""}:${filtersKey}`;
+    const listenerKey = `${scope}:${userId || ""}:${state || ""}:${district || ""}:${maxResults || "default"}:${filtersKey}`;
 
     if (import.meta.env.DEV) {
       const current = _listenerRegistry.get(listenerKey) || 0;
@@ -61,7 +63,7 @@ export function useLiveIssues(options: UseLiveIssuesOptions) {
     }
 
     const unsub = subscribeToIssues(
-      { scope, userId, state, district, filters: options.filters },
+      { scope, userId, state, district, maxResults, filters: options.filters },
       (data, metadata) => {
         setIssues(data);
         setLastSynced(new Date());
@@ -77,7 +79,7 @@ export function useLiveIssues(options: UseLiveIssuesOptions) {
         _listenerRegistry.set(listenerKey, Math.max(0, current - 1));
       }
     };
-  }, [scope, userId, state, district, enabled, filtersKey]);
+  }, [scope, userId, state, district, maxResults, enabled, filtersKey]);
 
   return { issues, isSyncing, isOffline, lastSynced };
 }

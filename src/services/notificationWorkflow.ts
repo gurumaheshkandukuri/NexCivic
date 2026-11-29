@@ -59,19 +59,20 @@ class NotificationWorkflowService {
           return prefs[categoryKey];
         }
       }
-    } catch (e) {
+    } catch {
       // Return true on read failure
     }
     return true; // Default enabled
   }
 
   /**
-   * Safe Dispatch Helper with Event Metadata and Expiration
+   * Safe Dispatch Helper with Event Metadata, State Isolation, and Expiration
    */
   private async dispatch(params: {
     eventId: string;
     recipientUID: string;
     recipientRole: string;
+    state?: string | null;
     templateResult: { title: string; body: string; type: string; priority: string };
     issueId: string;
     categoryKey: string;
@@ -80,11 +81,13 @@ class NotificationWorkflowService {
     expiresAt?: any;
   }): Promise<void> {
     const isEnabled = await this.isDeliveryEnabled(params.recipientUID, params.categoryKey);
-    
-    // Always write notification history document (Audit Trail)
+    const notifState = params.state || null;
+
+    // Always write notification history document (Audit Trail) with state isolation metadata
     await createNotification({
       recipientUID: params.recipientUID,
       recipientRole: params.recipientRole,
+      state: notifState,
       title: params.templateResult.title,
       body: params.templateResult.body,
       type: params.templateResult.type as NotificationType,
@@ -94,6 +97,7 @@ class NotificationWorkflowService {
       metadata: {
         eventId: params.eventId,
         issueId: params.issueId,
+        state: notifState,
         createdBy: params.createdBy || "system",
         recipientUID: params.recipientUID,
         recipientRole: params.recipientRole,
@@ -116,16 +120,19 @@ class NotificationWorkflowService {
       district: payload.district || "Local Region"
     });
 
-    // Notify Municipality HQ role group
-    await this.dispatch({
-      eventId: `${payload.eventId}_hq`,
-      recipientUID: "MUNICIPALITY_HQ_ALL",
-      recipientRole: ROLES.MUNICIPALITY_HQ,
-      templateResult: template,
-      issueId: payload.issueId,
-      categoryKey: "newComplaint",
-      createdBy: payload.reportedByUID
-    });
+    // Notify Municipality HQ role group scoped strictly by state
+    if (payload.state) {
+      await this.dispatch({
+        eventId: `${payload.eventId}_hq`,
+        recipientUID: "MUNICIPALITY_HQ_ALL",
+        recipientRole: ROLES.MUNICIPALITY_HQ,
+        state: payload.state,
+        templateResult: template,
+        issueId: payload.issueId,
+        categoryKey: "newComplaint",
+        createdBy: payload.reportedByUID
+      });
+    }
 
     // Notify Citizen who submitted complaint
     if (payload.reportedByUID && payload.reportedByUID !== "anonymous") {
@@ -139,6 +146,7 @@ class NotificationWorkflowService {
         eventId: `${payload.eventId}_citizen`,
         recipientUID: payload.reportedByUID,
         recipientRole: ROLES.CITIZEN,
+        state: payload.state || null,
         templateResult: citizenTemplate,
         issueId: payload.issueId,
         categoryKey: "newComplaint",
@@ -158,6 +166,7 @@ class NotificationWorkflowService {
         eventId: `${payload.eventId}_inspector`,
         recipientUID: payload.assignedInspectorUID,
         recipientRole: ROLES.FIELD_INSPECTOR,
+        state: payload.state || null,
         templateResult: assignTemplate,
         issueId: payload.issueId,
         categoryKey: "assignment",
@@ -180,6 +189,7 @@ class NotificationWorkflowService {
       eventId: `${payload.eventId}_inspector`,
       recipientUID: payload.assignedInspectorUID,
       recipientRole: ROLES.FIELD_INSPECTOR,
+      state: payload.state || null,
       templateResult: template,
       issueId: payload.issueId,
       categoryKey: "assignment"
@@ -190,6 +200,7 @@ class NotificationWorkflowService {
         eventId: `${payload.eventId}_citizen`,
         recipientUID: payload.reportedByUID,
         recipientRole: ROLES.CITIZEN,
+        state: payload.state || null,
         templateResult: template,
         issueId: payload.issueId,
         categoryKey: "assignment"
@@ -211,6 +222,7 @@ class NotificationWorkflowService {
         eventId: payload.eventId,
         recipientUID: payload.reportedByUID,
         recipientRole: ROLES.CITIZEN,
+        state: payload.state || null,
         templateResult: template,
         issueId: payload.issueId,
         categoryKey: "inspection",
@@ -221,6 +233,7 @@ class NotificationWorkflowService {
 
   private async handleInspectionCompleted(payload: IssueEventPayload): Promise<void> {
     if (this.isDuplicate(payload.eventId)) return;
+    if (!payload.state) return;
 
     const template = NOTIFICATION_TEMPLATES.INSPECTION_COMPLETED({
       complaintId: payload.complaintId,
@@ -232,6 +245,7 @@ class NotificationWorkflowService {
       eventId: payload.eventId,
       recipientUID: "MUNICIPALITY_HQ_ALL",
       recipientRole: ROLES.MUNICIPALITY_HQ,
+      state: payload.state,
       templateResult: template,
       issueId: payload.issueId,
       categoryKey: "inspection",
@@ -252,6 +266,7 @@ class NotificationWorkflowService {
         eventId: `${payload.eventId}_citizen`,
         recipientUID: payload.reportedByUID,
         recipientRole: ROLES.CITIZEN,
+        state: payload.state || null,
         templateResult: template,
         issueId: payload.issueId,
         categoryKey: "approval"
@@ -263,6 +278,7 @@ class NotificationWorkflowService {
         eventId: `${payload.eventId}_inspector`,
         recipientUID: payload.assignedInspectorUID,
         recipientRole: ROLES.FIELD_INSPECTOR,
+        state: payload.state || null,
         templateResult: template,
         issueId: payload.issueId,
         categoryKey: "approval"
@@ -285,6 +301,7 @@ class NotificationWorkflowService {
         eventId: payload.eventId,
         recipientUID: payload.reportedByUID,
         recipientRole: ROLES.CITIZEN,
+        state: payload.state || null,
         templateResult: template,
         issueId: payload.issueId,
         categoryKey: "system"
@@ -302,21 +319,25 @@ class NotificationWorkflowService {
       citizenName: payload.citizenName || "Citizen"
     });
 
-    await this.dispatch({
-      eventId: `${payload.eventId}_hq`,
-      recipientUID: "MUNICIPALITY_HQ_ALL",
-      recipientRole: ROLES.MUNICIPALITY_HQ,
-      templateResult: template,
-      issueId: payload.issueId,
-      categoryKey: "feedback",
-      createdBy: payload.reportedByUID
-    });
+    if (payload.state) {
+      await this.dispatch({
+        eventId: `${payload.eventId}_hq`,
+        recipientUID: "MUNICIPALITY_HQ_ALL",
+        recipientRole: ROLES.MUNICIPALITY_HQ,
+        state: payload.state,
+        templateResult: template,
+        issueId: payload.issueId,
+        categoryKey: "feedback",
+        createdBy: payload.reportedByUID
+      });
+    }
 
     if (payload.assignedInspectorUID) {
       await this.dispatch({
         eventId: `${payload.eventId}_inspector`,
         recipientUID: payload.assignedInspectorUID,
         recipientRole: ROLES.FIELD_INSPECTOR,
+        state: payload.state || null,
         templateResult: template,
         issueId: payload.issueId,
         categoryKey: "feedback",
